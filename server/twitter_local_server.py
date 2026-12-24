@@ -8,7 +8,7 @@
   ⚠️ لا تستخدم كلمة مرور حسابك الحقيقي في أي خدمة.
 - التخزين SQLite بجانب هذا الملف، والطلبات المجهولة تُسجَّل في unknown_requests.log
 التشغيل:  python twitter_local_server.py [--host 127.0.0.1] [--port 8765]
-إصدار السيرفر: v15 (يظهر في بانر التشغيل وصفحة /health؛ إن لم ترَ v15 فأنت
+إصدار السيرفر: v17 (يظهر في بانر التشغيل وصفحة /health؛ إن لم ترَ v17 فأنت
 تشغّل ملفًا قديمًا أو سيرفرًا قديمًا ما زال مربوطًا بالمنفذ 8765).
 من v5: لا حسابات بذرة/ترحيبية إطلاقًا؛ وعند أول تشغيل على قاعدة قديمة
 تُحذف الحسابات البذرة الأربعة وكل آثارها تلقائيًا مع الحفاظ الكامل على
@@ -52,13 +52,27 @@ trends/plus بصيغة وحدات الترند {modules,metadata} التي ين�
 منتقي الأفاتار "unassigned"، لأن جلب config عند العميل مخنوق بساعة
 (feature_timestamp_) فبقي كاش v13 ظاهرًا رغم v14. يقترن بتطبيق
 4040013 الذي يمسح كاش المفاتيح مرة واحدة ويفرض الأصلي في الكود.
+من v16: وضعا تشغيل من نفس الكود — محلي Termux كما هو تمامًا، ووضع
+استضافة WSGI دائمة (PythonAnywhere/alwaysdata المجاني) عبر application
+في هذا الملف وserver/wsgi.py. في وضع الاستضافة: التسجيل مغلق
+افتراضيًا، والأدمن لا يُفتح إلا بكلمة مرور TW_ADMIN_PASSWORD قوية
+(12+ حرفًا) أو هاش موجود، وحدود معدل وحجم طلب ومساحة، وكوكي آمن.
+من v17: نقطة عامة آمنة GET /server-info لشاشة الخوادم في التطبيق
+(الاسم/الوصف/الإصدار/عدد الحسابات والتغريدات/حالة التسجيل والصيانة
+فقط، بلا مسارات أو إيميلات أو بيانات أدمن وبلا تتبّع متصلين).
+الاسم والوصف من إعدادات الأدمن، ومتغيرا البيئة TW_SERVER_NAME و
+TW_SERVER_DESCRIPTION إن ضُبطا يتقدمان على الأدمن. وإصلاحات تدقيق:
+خصوصية محادثات الرسائل (المشاركون فقط)، رفع الوسائط وإرفاقها
+للمالك المسجّل فقط، بحث حرفي بلا أحرف LIKE البديلة، لا ريتويت
+مكرر ولا نجاح وهمي لحذف/ريتويت بلا صلاحية، وحساب بلا كلمة مرور
+محفوظة لا يُفتح بأي كلمة مرور (يُعاد تعيينه من الأدمن).
 """
-SERVER_VERSION = "v15"
+SERVER_VERSION = "v17"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, unquote_plus
+from urllib.parse import urlparse, parse_qs, unquote_plus, quote as _urlquote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def _data_dir():
@@ -95,6 +109,74 @@ LOCK = threading.RLock()
 ADMIN_SESSIONS = {}  # token -> {"exp": ts, "csrf": str} (ذاكرة فقط)
 _backup_timer = [None]
 HOST_LABEL = "127.0.0.1:8765"  # يُحدَّث عند التشغيل لبناء روابط الصور
+# ---- v16: وضع الاستضافة الدائمة (WSGI) ----
+HOSTED = os.environ.get("TW_HOSTED", "").strip().lower() in ("1", "true", "yes", "on")
+PUBLIC_BASE = os.environ.get("TW_PUBLIC_BASE_URL", "").rstrip("/")
+MAX_BODY = int(os.environ.get("TW_MAX_BODY_MB", "15" if HOSTED else "25")) * 1024 * 1024
+MAX_STORAGE = int(os.environ.get("TW_MAX_STORAGE_MB", "400")) * 1024 * 1024
+_RATE = {}
+_RATE_LOCK = threading.Lock()
+def public_base():
+    return PUBLIC_BASE or ("http://" + HOST_LABEL)
+def admin_env_password():
+    pw = os.environ.get("TW_ADMIN_PASSWORD", "")
+    return pw if len(pw) >= 12 else ""
+def registration_open(c):
+    v = get_setting(c, "registration_open")
+    if v is not None:
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+    if os.environ.get("TW_REGISTRATION_OPEN"):
+        return os.environ["TW_REGISTRATION_OPEN"].strip().lower() in ("1", "true", "yes", "on")
+    return not HOSTED  # على الإنترنت: مغلق حتى يفتحه صاحب السيرفر
+
+DEFAULT_SERVER_NAME = "خادم تويتر المحلي"
+DEFAULT_SERVER_DESCRIPTION = ("خادم لتطبيق تويتر 5.75 — الحسابات والتغريدات "
+                              "محفوظة على هذا الخادم فقط.")
+def clean_server_text(v, limit):
+    # سطر واحد نظيف: بلا أحرف تحكم/أسطر جديدة، وبحد طول صريح
+    v = re.sub(r"[\x00-\x1f\x7f]+", " ", str(v or ""))
+    return re.sub(r"\s+", " ", v).strip()[:limit]
+def server_identity(c):
+    """(name, description) المعروضان في /server-info.
+    الأولوية: متغيرا البيئة TW_SERVER_NAME/TW_SERVER_DESCRIPTION
+    (إن كانا غير فارغين) ثم إعدادا الأدمن server_name/server_description
+    ثم الافتراضي العربي. كل قيمة تُنظَّف وتُقصّ (80/300 حرفًا)."""
+    name = (clean_server_text(os.environ.get("TW_SERVER_NAME"), 80)
+            or clean_server_text(get_setting(c, "server_name"), 80)
+            or DEFAULT_SERVER_NAME)
+    desc = (clean_server_text(os.environ.get("TW_SERVER_DESCRIPTION"), 300)
+            or clean_server_text(get_setting(c, "server_description"), 300)
+            or DEFAULT_SERVER_DESCRIPTION)
+    return name, desc
+def server_info_obj(c):
+    """رد GET /server-info العام: معلومات عرض فقط لشاشة الخوادم.
+    لا مسارات ملفات ولا إيميلات ولا أي بيانات أدمن/جلسات، ولا عدد
+    «متصلين الآن» لأن السيرفر لا يتتبّع الحضور أصلًا (الجلسات لا
+    تنتهي، فعدّها سيكون رقمًا مضلّلًا). registration_open هي الحالة
+    الفعلية: مغلقة أثناء الصيانة ولو كان مفتاح التسجيل مفتوحًا."""
+    name, desc = server_identity(c)
+    maintenance = cfg_bool(c, "maintenance_mode", False)
+    return {
+        "name": name,
+        "description": desc,
+        "version": SERVER_VERSION,
+        "users": c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+        "tweets": c.execute("SELECT COUNT(*) FROM tweets").fetchone()[0],
+        "registration_open": bool(registration_open(c) and not maintenance),
+        "maintenance": bool(maintenance),
+    }
+def like_contains(q):
+    """نمط LIKE حرفي: علامتا % و_ والشرطة المائلة العكسية في نص
+    البحث أحرف عادية لا بدائل. يُستخدم مع ESCAPE في الاستعلام. بدونه كان بحث «%» يرجع
+    كل التغريدات، وبحث «_» يطابق أي حرف (ويوزرات فيها _ أصلًا)."""
+    return "%" + (q or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+def data_dir_bytes():
+    total = 0
+    for root, _dirs, files in os.walk(DATA_DIR):
+        for fn in files:
+            try: total += os.path.getsize(os.path.join(root, fn))
+            except OSError: pass
+    return total
 
 MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
 DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
@@ -525,6 +607,8 @@ def posting_gate(c, text="", media=False, me=None):
         return (403, msg, 261)
     if not cfg_bool(c, "posting_open", True):
         return (403, "النشر متوقف مؤقتًا من إدارة السيرفر المحلي.", 261)
+    if media and HOSTED and data_dir_bytes() > MAX_STORAGE:
+        return (507, "امتلأت مساحة الاستضافة المجانية تقريبًا؛ احذف وسائط قديمة أو نزّل النسخة الاحتياطية وخفّف البيانات.", 261)
     if media and not cfg_bool(c, "media_open", True):
         return (403, "رفع الوسائط متوقف مؤقتًا من إدارة السيرفر المحلي.", 261)
     maxlen = cfg_int(c, "max_tweet_len", 0)
@@ -670,8 +754,8 @@ def user_obj(c, u, me_id=None):
                                 (uid, me_id)).fetchone() is not None
     aver = u["avatar_ver"] if "avatar_ver" in u.keys() else 0
     bver = u["banner_ver"] if "banner_ver" in u.keys() else 0
-    img = "http://%s/img/avatar/%d%s.png" % (HOST_LABEL, uid, "_v%d" % aver if aver else "")
-    banner = "http://%s/img/banner/%d%s.png" % (HOST_LABEL, uid, "_v%d" % bver if bver else "")
+    img = "%s/img/avatar/%d%s.png" % (public_base(), uid, "_v%d" % aver if aver else "")
+    banner = "%s/img/banner/%d%s.png" % (public_base(), uid, "_v%d" % bver if bver else "")
     user_url = (u["url"] if "url" in u.keys() else "") or ""
     media_count = c.execute("SELECT COUNT(*) FROM tweets WHERE user_id=? AND media_ids<>''",
                             (uid,)).fetchone()[0]
@@ -931,7 +1015,7 @@ def media_entity(c, mid):
         dur = row["duration_ms"] or 0
     else:
         typ, ext, w, h, dur = "photo", "jpg", 600, 400, 0
-    base = "http://%s/media/%s" % (HOST_LABEL, mid)
+    base = "%s/media/%s" % (public_base(), mid)
     file_url = "%s.%s" % (base, ext)
     thumb = base + "/thumb" if typ == "video" else file_url
     def scaled(maxw):
@@ -1088,7 +1172,7 @@ class Handler(BaseHTTPRequestHandler):
         # الكيانات؛ BaseHTTPRequestHandler لا يفكّه تلقائيًا فنتعامل معه هنا.
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             chunks, total = [], 0
-            while total <= 25 * 1024 * 1024:
+            while total <= MAX_BODY:
                 line = self.rfile.readline(65536).strip()
                 try:
                     size = int(line.split(b";")[0], 16)
@@ -1105,7 +1189,7 @@ class Handler(BaseHTTPRequestHandler):
                 total += size
                 self.rfile.readline(65536)  # CRLF بعد كل قطعة
             return b"".join(chunks)
-        length = min(safe_int(self.headers.get("Content-Length"), 0), 25 * 1024 * 1024)
+        length = min(safe_int(self.headers.get("Content-Length"), 0), MAX_BODY)
         return self.rfile.read(length) if length > 0 else b""
 
     def params(self):
@@ -1304,10 +1388,15 @@ class Handler(BaseHTTPRequestHandler):
             u = c.execute("SELECT * FROM users WHERE screen_name=? COLLATE NOCASE",
                           (sn,)).fetchone()
             if u is None:
-                if not cfg_bool(c, "registration_open", True) or \
+                if not registration_open(c) or \
                         cfg_bool(c, "maintenance_mode", False):
                     return None, (403, "التسجيل مغلق مؤقتًا من إدارة "
                                   "السيرفر المحلي. الحسابات الموجودة تدخل عاديًا.", 261)
+                if HOSTED and len(password) < 6:
+                    # إنشاء حساب جديد على الإنترنت عبر الدخول المباشر
+                    # يخضع لنفس حد التسجيل (6+)؛ المحلي كما هو تمامًا.
+                    return None, (403, "Password must be at least 6 characters "
+                                  "on this server.", 32)
                 if not allow_create:
                     return None, (401, "Wrong username or password for this local "
                                   "account. If you forgot it, reset it from the "
@@ -1315,7 +1404,13 @@ class Handler(BaseHTTPRequestHandler):
                 u = self.create_local_user(
                     c, sn, ident, password,
                     email=ident if "@" in ident[1:] else "")
-        elif u["pw_hash"] and not check_pw(password, u["pw_hash"]):
+        elif not u["pw_hash"]:
+            # حساب مستعاد/قديم بلا كلمة مرور محفوظة: لا يُفتح بأي
+            # كلمة مرور (كان يمرّ صامتًا)؛ الأدمن يعيّن له واحدة.
+            return None, (401, "This local account has no password set. "
+                          "Reset it from the admin panel: "
+                          "http://127.0.0.1:8765/admin", 32)
+        elif not check_pw(password, u["pw_hash"]):
             return None, (401, "Wrong username or password for this local "
                           "account. If you forgot it, reset it from the "
                           "admin panel: http://127.0.0.1:8765/admin", 32)
@@ -1403,6 +1498,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
@@ -1490,8 +1588,8 @@ class Handler(BaseHTTPRequestHandler):
                "إلغاء التثبيت" if pinned else "📌 تثبيت", hid))
 
     def admin_route(self, path, p):
-        # localhost فقط مهما كان --host
-        if self.client_address[0] not in ("127.0.0.1", "::1"):
+        # محليًا: localhost فقط. استضافة: كلمة مرور الأدمن هي البوابة.
+        if not HOSTED and self.client_address[0] not in ("127.0.0.1", "::1"):
             return self.send_html(self.admin_page("ممنوع",
                 "<div class=card><h1>⛔ لوحة الإدارة من نفس الجهاز فقط</h1></div>"), 403)
         from urllib.parse import quote as _q
@@ -1505,6 +1603,9 @@ class Handler(BaseHTTPRequestHandler):
         token, sess = self.admin_session()
 
         if path == "/admin/setup" and self.command == "POST":
+            if HOSTED:
+                return self.send_html(self.admin_page("ممنوع",
+                    "<div class=card><h1>⛔ في وضع الاستضافة تُضبط كلمة مرور الأدمن من متغير البيئة TW_ADMIN_PASSWORD (12 حرفًا على الأقل) في إعدادات الاستضافة، لا من المتصفح.</h1></div>"), 403)
             if admin_hash:
                 return self.admin_redirect("/admin")
             pw = p.get("password") or ""
@@ -1519,7 +1620,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.admin_redirect("/admin?msg=" + _q("تم إنشاء كلمة مرور الإدارة، سجّل الدخول بها."))
         if path == "/admin/login" and self.command == "POST":
             pw = p.get("password") or ""
-            if admin_hash and check_pw(pw, admin_hash):
+            env_pw = admin_env_password()
+            if (env_pw and hmac.compare_digest(pw, env_pw)) or \
+                    (not env_pw and admin_hash and check_pw(pw, admin_hash)):
                 token = secrets.token_urlsafe(32)
                 ADMIN_SESSIONS[token] = {"exp": time.time() + 12 * 3600,
                                          "csrf": secrets.token_urlsafe(24)}
@@ -1527,7 +1630,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(303)
                 self.send_header("Location", "/admin")
                 self.send_header("Set-Cookie",
-                    "admin_session=%s; Path=/admin; HttpOnly; SameSite=Strict" % token)
+                    "admin_session=%s; Path=/admin; HttpOnly; SameSite=Strict; Max-Age=43200%s"
+                    % (token, "; Secure" if HOSTED else ""))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -1535,7 +1639,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(self.admin_page("دخول الإدارة",
                 "<div class=card><div class=err>كلمة مرور الإدارة غير صحيحة.</div>"
                 "<p><a href=/admin>حاول مجددًا</a></p></div>"), 401)
-        if not admin_hash:
+        if HOSTED and not admin_hash and not admin_env_password():
+            return self.send_html(self.admin_page("إعداد الإدارة",
+                "<div class=card><h1>⛔ لوحة الإدارة مقفلة</h1>"
+                "<p>في وضع الاستضافة العامة لا تُفتح اللوحة حتى تضبط "
+                "<code>TW_ADMIN_PASSWORD</code> (12 حرفًا على الأقل) في متغيرات بيئة "
+                "الاستضافة ثم تعيد تحميل التطبيق.</p></div>"), 403)
+        if not admin_hash and not admin_env_password():
             return self.send_html(self.admin_page("إعداد الإدارة", flash +
                 "<div class=card><h1>🐦 إدارة تويتر المحلي " + SERVER_VERSION + "</h1>"
                 "<p>أول مرة: حدّد كلمة مرور للإدارة (خاصة باللوحة، ليست كلمة مرور حسابك).</p>"
@@ -1780,6 +1890,12 @@ class Handler(BaseHTTPRequestHandler):
                               "maintenance_mode"):
                         set_setting(c, k, "1" if p.get(k) == "yes" else "0")
                     set_setting(c, "maintenance_msg", (p.get("maintenance_msg") or "")[:200])
+                    if "server_name" in p:
+                        set_setting(c, "server_name",
+                                    clean_server_text(p.get("server_name"), 80))
+                    if "server_description" in p:
+                        set_setting(c, "server_description",
+                                    clean_server_text(p.get("server_description"), 300))
                     set_setting(c, "max_tweet_len",
                                 max(0, min(safe_int(p.get("max_tweet_len")), 10000)))
                     set_setting(c, "banned_words", (p.get("banned_words") or "")[:2000])
@@ -2147,6 +2263,12 @@ class Handler(BaseHTTPRequestHandler):
                     "<form method=post action=/admin/action>"
                     "<input type=hidden name=csrf value=%s>"
                     "<input type=hidden name=action value=save_settings>"
+                    "اسم الخادم (يظهر في شاشة الخوادم بالتطبيق) "
+                    "<input name=server_name value=\"%s\" size=40 maxlength=80 "
+                    "placeholder='خادم تويتر المحلي'><br>"
+                    "وصف الخادم <input name=server_description value=\"%s\" size=60 maxlength=300 "
+                    "placeholder='خادم لتطبيق تويتر 5.75'><br>"
+                    "<span class=muted>%s</span><br>"
                     "<label><input type=checkbox name=registration_open value=yes%s> التسجيل مفتوح</label><br>"
                     "<label><input type=checkbox name=posting_open value=yes%s> النشر مفتوح</label><br>"
                     "<label><input type=checkbox name=media_open value=yes%s> رفع الوسائط مفتوح</label><br>"
@@ -2164,7 +2286,19 @@ class Handler(BaseHTTPRequestHandler):
                        ("<p class=muted>الأكثر لايكًا حقيقيًا: @%s «%s» (%d)</p>"
                         % (esc(top["screen_name"]), esc((top["text"] or "")[:80]), top["n"]))
                        if top and top["n"] else "",
-                       csrf, chk("registration_open"), chk("posting_open"),
+                       csrf,
+                       esc(get_setting(c, "server_name") or "", quote=True),
+                       esc(get_setting(c, "server_description") or "", quote=True),
+                       ("⚠️ متغيرا البيئة TW_SERVER_NAME/TW_SERVER_DESCRIPTION "
+                        "مضبوطان في الاستضافة ويتقدمان على الحقلين أعلاه في "
+                        "/server-info؛ عدّلهما من إعدادات الاستضافة."
+                        if (os.environ.get("TW_SERVER_NAME") or "").strip()
+                        or (os.environ.get("TW_SERVER_DESCRIPTION") or "").strip()
+                        else "الاسم والوصف يظهران عبر /server-info في شاشة الخوادم "
+                             "بالتطبيق. فارغ = الافتراضي، ومتغيرا البيئة "
+                             "TW_SERVER_NAME/TW_SERVER_DESCRIPTION إن ضُبطا "
+                             "يتقدمان على هذين الحقلين."),
+                       chk("registration_open"), chk("posting_open"),
                        chk("media_open"), chk("maintenance_mode", False),
                        esc(get_setting(c, "maintenance_msg") or "", quote=True),
                        cfg_int(c, "max_tweet_len", 0),
@@ -2176,11 +2310,46 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_html(self.admin_page("غير موجود",
             "<div class=card><h1>صفحة غير موجودة</h1><p><a href=/admin>لوحة الإدارة</a></p></div>"), 404)
 
+    def client_ip(self):
+        if HOSTED:
+            xff = self.headers.get("X-Forwarded-For") or ""
+            if xff:
+                return xff.split(",")[0].strip()
+        return self.client_address[0]
+    def rate_limited(self, path):
+        if not HOSTED:
+            return False
+        now = time.time()
+        if path in ("/server-info", "/server-info.json"):
+            # فحص شاشة الخوادم متكرر بطبيعته: حد سخي مستقل لا يستهلك
+            # حصة بقية الطلبات ولا يُخنق بها (120/دقيقة لكل IP).
+            limit, window, bucket = 120, 60, "server-info"
+        elif path.startswith("/admin") or path in ("/auth/1/xauth_password.json", "/oauth/access_token"):
+            limit, window, bucket = 30, 300, "auth"
+        elif "account/create" in path or "signup" in path:
+            limit, window, bucket = 10, 3600, "signup"
+        else:
+            limit, window, bucket = 900, 60, "all"
+        key = (bucket, self.client_ip())
+        with _RATE_LOCK:
+            hits = [t for t in _RATE.get(key, []) if now - t < window]
+            if len(hits) >= limit:
+                _RATE[key] = hits
+                return True
+            hits.append(now)
+            _RATE[key] = hits
+            if len(_RATE) > 5000:
+                for k in list(_RATE)[:1000]:
+                    _RATE.pop(k, None)
+        return False
     def handle_req(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         self._status = 0
         try:
+            if self.rate_limited(path):
+                self.error(429, "Too many requests. Try again later.", 88)
+                return
             p = self.params()
             if path == "/admin" or path.startswith("/admin/"):
                 with LOCK:
@@ -2201,7 +2370,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             sys.stderr.write("ERROR %s %s: %r\n" % (self.command, path, e))
             try:
-                self.error(500, "local server error: %s" % e, 131)
+                self.error(500, "local server error", 131)
             except Exception:
                 pass
         finally:
@@ -2241,7 +2410,8 @@ class Handler(BaseHTTPRequestHandler):
         # مساعدة/قياس/صور) تبقى مفتوحة حتى يتم الدخول النظيف.
         if _oauth_token and me is None:
             _public = (
-                path in ("/", "/health") or path.startswith("/local/")
+                path in ("/", "/health", "/server-info", "/server-info.json")
+                or path.startswith("/local/")
                 or path.startswith("/img/") or path.startswith("/crashlytics")
                 or (path.startswith("/media/") and self.command == "GET")
                 or norm in ("/auth/1/xauth_password", "/oauth/access_token",
@@ -2268,6 +2438,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(401, "Invalid or expired token. Log in again "
                                   "with your local username and password.", 89)
 
+        if path in ("/server-info", "/server-info.json"):
+            # عام بلا دخول لشاشة الخوادم؛ قراءة فقط.
+            if self.command not in ("GET", "HEAD"):
+                return self.error(405, "Method not allowed", 32)
+            return self.send_json(server_info_obj(c),
+                                  headers={"Cache-Control": "no-store"})
         if path in ("/", "/health"):
             return self.send_bytes(
                 ("<html dir=rtl lang=ar><meta charset=utf-8>"
@@ -2435,7 +2611,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"valid": True, "available": True,
                                    "normalized_phone_number": p.get("phone_number") or ""})
         if norm in ("/account/create", "/mobile_client_api/signup"):
-            if not cfg_bool(c, "registration_open", True) or \
+            if not registration_open(c) or \
                     cfg_bool(c, "maintenance_mode", False):
                 return self.send_json(
                     {"screen_name": "التسجيل مغلق مؤقتًا من إدارة السيرفر المحلي."}, 403)
@@ -2744,8 +2920,8 @@ class Handler(BaseHTTPRequestHandler):
             # محلّلا هذين المسارين ينتظران modules/metadata لا خطًا غنيًا؛
             # الصيغة الغنية كانت تجعل نتائج البحث فارغة دائمًا.
             q = (p.get("q") or p.get("query") or "").strip()
-            tweets = self.tweets_query(c, p, "AND text LIKE ?",
-                                       ("%" + q + "%",)) if q \
+            tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
+                                       (like_contains(q),)) if q \
                 else self.tweets_query(c, p)
             modules = []
             for t in tweets:
@@ -2772,8 +2948,8 @@ class Handler(BaseHTTPRequestHandler):
                 tweets = self.tweets_query(c, p, "AND user_id=?",
                                            (target["id"],)) if target else []
             elif norm.startswith("/activity"):
-                tweets = self.tweets_query(c, p, "AND text LIKE ?",
-                                           ("%%@%s%%" % (me["screen_name"] if me else ""),)) if me else []
+                tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
+                                           (like_contains("@" + me["screen_name"]),)) if me else []
             else:
                 tweets = self.tweets_query(c, p)
             self._result_count = len(tweets)
@@ -2789,8 +2965,8 @@ class Handler(BaseHTTPRequestHandler):
                     "/statuses/user_timeline", "/statuses/media_timeline",
                     "/statuses/retweets_of_me", "/favorites/list", "/lists/statuses"):
             if norm == "/statuses/mentions_timeline":
-                tweets = self.tweets_query(c, p, "AND text LIKE ?",
-                                           ("%%@%s%%" % (me["screen_name"] if me else ""),)) if me else []
+                tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
+                                           (like_contains("@" + me["screen_name"]),)) if me else []
             elif norm in ("/statuses/user_timeline", "/statuses/media_timeline"):
                 target = self.find_user(c, p) or me
                 extra = " AND media_ids<>''" if norm.endswith("media_timeline") else ""
@@ -2818,8 +2994,14 @@ class Handler(BaseHTTPRequestHandler):
             if not me:
                 return self.error(401, "Could not authenticate you", 89)
             text = (p.get("status") or "").strip()
-            media_ids = [x for x in re.findall(r"\d+", p.get("media_ids") or "")
-                         if media_row(c, x) is not None]
+            media_ids = []
+            for x in re.findall(r"\d+", p.get("media_ids") or ""):
+                _mr = media_row(c, x)
+                # وسائطي المكتملة فقط (أو قديمة بلا مالك owner=0 من
+                # ملف موجود)؛ لا إرفاق وسائط حساب آخر بمعرفها.
+                if _mr is not None and _mr["finalized"] \
+                        and (_mr["owner_id"] or 0) in (0, me_id):
+                    media_ids.append(x)
             gate = posting_gate(c, text, media=bool(media_ids), me=me)
             if gate:
                 return self.error(gate[0], gate[1], gate[2])
@@ -2840,9 +3022,14 @@ class Handler(BaseHTTPRequestHandler):
         if m or norm in ("/statuses/destroy", "/statuses/retweet"):
             tid = int(m.group(2)) if m else safe_int(p.get("id"))
             action = m.group(1) if m else norm.split("/")[-1]
+            if not me:
+                return self.error(401, "Could not authenticate you", 89)
             t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
             if not t:
                 return self.error(404, "No status found with that ID", 144)
+            if action == "destroy" and t["user_id"] != me_id:
+                # كان يرد 200 بنجاح وهمي والتغريدة باقية
+                return self.error(403, "You cannot delete another user's status", 179)
             if action != "destroy":
                 au = c.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
                 if au and is_banned(au):
@@ -2853,6 +3040,12 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("DELETE FROM tweets WHERE id=?", (tid,))
                 c.execute("DELETE FROM favorites WHERE tweet_id=?", (tid,))
             elif action == "retweet" and me:
+                _existing_rt = c.execute(
+                    "SELECT * FROM tweets WHERE user_id=? AND retweet_of=?",
+                    (me_id, tid)).fetchone()
+                if _existing_rt:
+                    # ريتويت مكرر (نقر مزدوج/إعادة طلب) يرجع الموجود
+                    return self.send_json(tweet_obj(c, _existing_rt, me_id))
                 gate = posting_gate(c, "", me=me)
                 if gate:
                     return self.error(gate[0], gate[1], gate[2])
@@ -2902,7 +3095,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- البحث والترندات ----
         if norm in ("/search/tweets", "/search"):
             q = (p.get("q") or p.get("query") or "").strip()
-            tweets = self.tweets_query(c, p, "AND text LIKE ?", ("%" + q + "%",)) if q \
+            tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'", (like_contains(q),)) if q \
                 else self.tweets_query(c, p)
             return self.send_json({
                 "statuses": [tweet_obj(c, t, me_id) for t in tweets],
@@ -2928,7 +3121,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "oneclick": [],
                                    "events": [], "num_results": len(users)})
         if norm in ("/trends/place", "/trends/plus"):
-            trends = [{"name": t, "url": "http://%s/search?q=%s" % (HOST_LABEL, t),
+            trends = [{"name": t, "url": "%s/search?q=%s" % (public_base(), _urlquote(t, safe="")),
                        "promoted_content": None, "query": t, "tweet_volume": None}
                       for t in local_trends(c)]
             if norm == "/trends/plus":
@@ -2964,7 +3157,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "locations": [{"name": "Worldwide", "woeid": 1}]}])
         if norm in ("/trends/available", "/trends/closest"):
             loc = {"name": "Worldwide", "placeType": {"code": 19, "name": "Supername"},
-                   "url": "http://%s" % HOST_LABEL, "parentid": 0, "country": "",
+                   "url": public_base(), "parentid": 0, "country": "",
                    "woeid": 1, "countryCode": None}
             return self.send_json([loc] if norm.endswith("available") else loc)
 
@@ -3184,8 +3377,12 @@ class Handler(BaseHTTPRequestHandler):
             if not recipients and p.get("screen_name"):
                 t = self.find_user(c, p)
                 recipients = [t["id"]] if t else []
-            dm_media = [x for x in re.findall(r"\d+", p.get("media_ids") or "")
-                        if media_row(c, x) is not None]
+            dm_media = []
+            for x in re.findall(r"\d+", p.get("media_ids") or ""):
+                _mr = media_row(c, x)
+                if _mr is not None and _mr["finalized"] \
+                        and (_mr["owner_id"] or 0) in (0, me_id):
+                    dm_media.append(x)
             if (not text and not dm_media) or not recipients:
                 return self.error(403, "Missing text or recipient", 32)
             rows = []
@@ -3208,7 +3405,13 @@ class Handler(BaseHTTPRequestHandler):
                              " ORDER BY d.id DESC LIMIT 100", (me_id, me_id)).fetchall()
             return self.send_json(self.dm_payload(c, me_id, rows))
         if norm == "/dm/conversation":
+            if not me:
+                return self.error(401, "Could not authenticate you", 89)
             ids = [safe_int(x) for x in re.findall(r"\d+", p.get("conversation_id") or "")]
+            if len(ids) >= 2 and me_id not in ids:
+                # المحادثة للمشاركين فقط؛ معرفات الحسابات متسلسلة
+                # فمعرفتها لا تفتح رسائل غيرك (مهم على الاستضافة).
+                return self.error(403, "Not a participant in this conversation", 32)
             if len(ids) >= 2:
                 rows = c.execute(
                     "SELECT * FROM dms WHERE (sender_id=? AND recipient_id=?)"
@@ -3249,6 +3452,9 @@ class Handler(BaseHTTPRequestHandler):
             # X-SessionPhase: INIT|APPEND|FINALIZE + X-MediaId +
             # X-SegmentIndex + X-TotalBytes + X-Media-Type (للفيديو).
             # ويدعم أيضًا command=INIT/APPEND/FINALIZE والرفع البسيط.
+            if not me:
+                # كان الرفع مفتوحًا بلا دخول (يملأ مساحة الاستضافة)
+                return self.error(401, "Could not authenticate you", 89)
             phase = (self.headers.get("X-SessionPhase")
                      or p.get("command") or "").upper()
             if phase in ("", "INIT"):
@@ -3300,6 +3506,10 @@ class Handler(BaseHTTPRequestHandler):
                                        "expires_after_secs": 86400})
             if phase == "APPEND":
                 mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
+                _own = c.execute("SELECT owner_id FROM media WHERE id=?",
+                                 (mid,)).fetchone()
+                if _own is not None and (_own[0] or 0) not in (0, me_id):
+                    return self.error(403, "Media belongs to another account", 32)
                 seg = safe_int(self.headers.get("X-SegmentIndex")
                                or p.get("segment_index"))
                 data = self._multipart_file("media") or self._multipart_file()
@@ -3311,6 +3521,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({})
             if phase in ("FINALIZE", "STATUS"):
                 mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
+                _own = c.execute("SELECT owner_id FROM media WHERE id=?",
+                                 (mid,)).fetchone()
+                if _own is not None and (_own[0] or 0) not in (0, me_id):
+                    return self.error(403, "Media belongs to another account", 32)
                 return self.send_json(finalize_media(mid))
             # رفع بسيط: جزء ملف media أو media_data base64
             mid = next_id(c, "media", 800000000000000001)
@@ -3519,6 +3733,69 @@ class Handler(BaseHTTPRequestHandler):
         if norm.rsplit("/", 1)[-1] in ("list", "timeline", "ids"):
             return self.send_json([])
         return self.send_json({})
+
+
+# ---- v16: نقطة دخول WSGI للاستضافة الدائمة (PythonAnywhere/alwaysdata) ----
+_wsgi_ready = [False]
+def application(environ, start_response):
+    """WSGI: نفس Handler ونفس البيانات، بلا منفذ مخصص.
+    اضبط في الاستضافة: TW_HOSTED=1 وTW_ADMIN_PASSWORD قوية و
+    TW_PUBLIC_BASE_URL=https://username.pythonanywhere.com و
+    TW_LOCAL_DATA_DIR لمجلد بيانات دائم داخل حسابك."""
+    global HOSTED, PUBLIC_BASE, HOST_LABEL
+    HOSTED = True
+    host = environ.get("HTTP_HOST") or "localhost"
+    PUBLIC_BASE = (os.environ.get("TW_PUBLIC_BASE_URL")
+                   or ("https://" + host)).rstrip("/")
+    HOST_LABEL = host
+    if not _wsgi_ready[0]:
+        init_db()
+        _wsgi_ready[0] = True
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        length = 0
+    body = environ["wsgi.input"].read(min(length, MAX_BODY)) if length > 0 else b""
+    path = environ.get("PATH_INFO") or "/"
+    qs = environ.get("QUERY_STRING") or ""
+    h = Handler.__new__(Handler)
+    h.command = environ.get("REQUEST_METHOD") or "GET"
+    h.path = path + ("?" + qs if qs else "")
+    h.request_version = "HTTP/1.1"
+    h.requestline = "%s %s HTTP/1.1" % (h.command, h.path)
+    h.close_connection = True
+    h.client_address = (environ.get("REMOTE_ADDR") or "127.0.0.1", 0)
+    h.server = None
+    h.rfile = io.BytesIO(body)
+    h.wfile = io.BytesIO()
+    h._headers_buffer = []
+    headers = {}
+    for k, v in environ.items():
+        if k.startswith("HTTP_"):
+            headers[k[5:].replace("_", "-").title()] = v
+    if environ.get("CONTENT_TYPE"):
+        headers["Content-Type"] = environ["CONTENT_TYPE"]
+    if length:
+        headers["Content-Length"] = str(len(body))
+    import email.message
+    msg = email.message.Message()
+    for k, v in headers.items():
+        msg[k] = v
+    h.headers = msg
+    h.handle_req()
+    raw = h.wfile.getvalue()
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").split("\r\n")
+    status = lines[0].split(" ", 1)[1] if " " in lines[0] else "200 OK"
+    resp_headers = []
+    for line in lines[1:]:
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            if k.lower() != "content-length":
+                resp_headers.append((k, v))
+    resp_headers.append(("Content-Length", str(len(payload))))
+    start_response(status, resp_headers)
+    return [payload]
 
 def main():
     global HOST_LABEL
