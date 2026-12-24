@@ -8,7 +8,7 @@
   ⚠️ لا تستخدم كلمة مرور حسابك الحقيقي في أي خدمة.
 - التخزين SQLite بجانب هذا الملف، والطلبات المجهولة تُسجَّل في unknown_requests.log
 التشغيل:  python twitter_local_server.py [--host 127.0.0.1] [--port 8765]
-إصدار السيرفر: v17 (يظهر في بانر التشغيل وصفحة /health؛ إن لم ترَ v17 فأنت
+إصدار السيرفر: v18 (يظهر في بانر التشغيل وصفحة /health؛ إن لم ترَ v18 فأنت
 تشغّل ملفًا قديمًا أو سيرفرًا قديمًا ما زال مربوطًا بالمنفذ 8765).
 من v5: لا حسابات بذرة/ترحيبية إطلاقًا؛ وعند أول تشغيل على قاعدة قديمة
 تُحذف الحسابات البذرة الأربعة وكل آثارها تلقائيًا مع الحفاظ الكامل على
@@ -66,8 +66,12 @@ TW_SERVER_DESCRIPTION إن ضُبطا يتقدمان على الأدمن. وإص
 للمالك المسجّل فقط، بحث حرفي بلا أحرف LIKE البديلة، لا ريتويت
 مكرر ولا نجاح وهمي لحذف/ريتويت بلا صلاحية، وحساب بلا كلمة مرور
 محفوظة لا يُفتح بأي كلمة مرور (يُعاد تعيينه من الأدمن).
+من v18: /server-info يحمل بصمة تطبيق صريحة (app=twitter75-local
+وapi=1) حتى تتحقق شاشة الخوادم في التطبيق 4040015 أن الرابط
+خادم تويتر محلي فعلًا لا أي موقع يرد 200، وHEAD على /health
+و/server-info بلا جسم. بقية السلوك والأمان كما v17 تمامًا.
 """
-SERVER_VERSION = "v17"
+SERVER_VERSION = "v18"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from datetime import datetime, timezone
@@ -157,6 +161,8 @@ def server_info_obj(c):
     name, desc = server_identity(c)
     maintenance = cfg_bool(c, "maintenance_mode", False)
     return {
+        "app": "twitter75-local",
+        "api": 1,
         "name": name,
         "description": desc,
         "version": SERVER_VERSION,

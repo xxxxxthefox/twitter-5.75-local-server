@@ -1,6 +1,6 @@
 <div dir="rtl">
 
-# سيرفر تويتر 5.75 المحلي (Termux) — v17
+# سيرفر تويتر 5.75 المحلي (Termux) — v18
 
 ملف واحد `twitter_local_server.py` بمكتبة بايثون القياسية فقط — بلا `pip`
 وبلا أي اعتماد خارجي. يعمل افتراضيًا على `127.0.0.1:8765`
@@ -15,7 +15,7 @@ cd /storage/emulated/0/Download/termux-server
 python twitter_local_server.py
 ```
 
-- البانر يجب أن يقول **server v17**؛ إن قال إن المنفذ مستخدم فالقديم ما زال
+- البانر يجب أن يقول **server v18**؛ إن قال إن المنفذ مستخدم فالقديم ما زال
   يعمل على 8765 والتطبيق سيكلّمه هو — أوقفه بالأمر أعلاه وأعد التشغيل.
 - فحص سريع من متصفح الهاتف: `http://127.0.0.1:8765/health`
 - لوحة الأدمن: `http://127.0.0.1:8765/admin`
@@ -67,13 +67,13 @@ python twitter_local_server.py --backup-now            # نسخة فورية د�
 
 نفس الملف يعمل على PythonAnywhere/alwaysdata المجاني عبر `wsgi.py` ومتغيرات البيئة (`TW_HOSTED`, `TW_ADMIN_PASSWORD`, `TW_PUBLIC_BASE_URL`, `TW_LOCAL_DATA_DIR`). الخطوات في [دليل الاستضافة](../docs/hosting.md).
 
-## معلومات الخادم `/server-info` (v17)
+## معلومات الخادم `/server-info` (v18)
 
 نقطة عامة بلا دخول تستهلكها شاشة «الخوادم» في التطبيق لفحص أي خادم:
 
 ```bash
 curl http://127.0.0.1:8765/server-info
-# {"name": "خادم تويتر المحلي", "description": "…", "version": "v17",
+# {"name": "خادم تويتر المحلي", "description": "…", "version": "v18",
 #  "users": 0, "tweets": 0, "registration_open": true, "maintenance": false}
 ```
 
