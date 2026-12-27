@@ -8,7 +8,7 @@ Local Twitter server to revive the Twitter 5.75.0 (2015) on the same phone via T
   ⚠️ Do not use your real account password for any service.
 - Storage SQLite next to this file, and anonymous requests are logged in unknown_requests.log
 Running:  python twitter_local_server_en.py [--host 127.0.0.1] [--port 8765]
-Server version: v24 (appears in the startup banner and the /health; if you don't see v24 then you are
+Server version: v25 (appears in the startup banner and the /health; if you don't see v25 then you are
 running an old file or an old server still bound to the port 8765).
 From v5: No seed/welcome accounts at all; and on first run against an old database
 the four seed accounts and all their traces are deleted automatically, fully preserving
@@ -104,7 +104,7 @@ removes it from both timeline and detail display, so the link stays
 invisible. conversation/show returns the reply array its parser
 expects; related/retweets fallbacks return correct types.
 """
-SERVER_VERSION = "v24"
+SERVER_VERSION = "v25"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -1044,12 +1044,13 @@ def entities_for(text, c=None):
     for m in re.finditer(r"(?<![A-Za-z0-9_@.])@([A-Za-z0-9_]{1,30})", text):
         if _in_url(m.start()):
             continue
-        mu = c.execute("SELECT id,name FROM users WHERE screen_name=? COLLATE NOCASE",
+        mu = c.execute("SELECT id,name,verified FROM users WHERE screen_name=? COLLATE NOCASE",
                        (m.group(1),)).fetchone() if c else None
         mentions.append({"screen_name": m.group(1),
                          "name": mu["name"] if mu else m.group(1),
                          "id": mu["id"] if mu else 0,
                          "id_str": str(mu["id"]) if mu else "0",
+                         "verified": bool(mu["verified"]) if mu else False,
                          "indices": [_utf16_len(text[:m.start()]),
                                      _utf16_len(text[:m.end()])]})
     for m in re.finditer(r"(?<![A-Za-z0-9_])\$([A-Za-z]{1,6})\b", text):
@@ -4693,7 +4694,7 @@ class Handler(BaseHTTPRequestHandler):
                 f = c.execute("SELECT * FROM follows WHERE follower_id=? AND followee_id=?",
                               (a["id"], b["id"])).fetchone()
                 return {"id": a["id"], "id_str": str(a["id"]),
-                        "screen_name": a["screen_name"],
+                        "screen_name": a["screen_name"], "verified": bool(a["verified"]),
                         "following": f is not None,
                         "followed_by": c.execute(
                             "SELECT 1 FROM follows WHERE follower_id=? AND followee_id=?",
@@ -4743,7 +4744,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not conns:
                     conns.append("none")
                 out.append({"name": u["name"], "screen_name": u["screen_name"],
-                            "id": u["id"], "id_str": str(u["id"]), "connections": conns})
+                            "id": u["id"], "id_str": str(u["id"]), "verified": bool(u["verified"]), "connections": conns})
             return self.send_json(out)
         if norm.startswith("/users/recommendations") or norm.startswith("/suggestions"):
             # suggest only people they do not follow yet; returning the same followed accounts makes

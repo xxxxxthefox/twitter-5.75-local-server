@@ -1,6 +1,6 @@
 # Twitter 5.75 Local Server
 
-Server v24 for the modified Twitter 5.75.0 app. Runs on your own device or hosting. No connection to Twitter/X.
+Server v25 for the modified Twitter 5.75.0 app. Runs on your own device or hosting. No connection to Twitter/X.
 
 Run: `python twitter_local_server_en.py`
 
