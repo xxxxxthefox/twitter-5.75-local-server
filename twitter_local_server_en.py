@@ -8,7 +8,7 @@ Local Twitter server to revive the Twitter 5.75.0 (2015) on the same phone via T
   ⚠️ Do not use your real account password for any service.
 - Storage SQLite next to this file, and anonymous requests are logged in unknown_requests.log
 Running:  python twitter_local_server_en.py [--host 127.0.0.1] [--port 8765]
-Server version: v23 (appears in the startup banner and the /health; if you don't see v20 then you are
+Server version: v24 (appears in the startup banner and the /health; if you don't see v24 then you are
 running an old file or an old server still bound to the port 8765).
 From v5: No seed/welcome accounts at all; and on first run against an old database
 the four seed accounts and all their traces are deleted automatically, fully preserving
@@ -88,6 +88,12 @@ Media entities carry an empty display_url and zero-length indices at
 the end of the text, so the client renders only the user's own text
 while the photo still displays from media_url. Existing tweets with
 the glued link are cleaned on read.
+From v24: full audit fixes - protected accounts and follow requests,
+blocks/mutes/DM permissions enforced, quote-from-app and URL entities,
+home social filter, DM groups and correct DM/activity envelopes, private
+lists, search operators and pagination, profile banner/background/birthdate,
+avatar _normal URLs, account settings email/password, admin hardening.
+Data-compatible migrations only; no data is deleted. App stays 4040018.
 From v23: tweet-detail crash fix. The v22 empty display_url with
 indices [n,n] crashed the detail screen accessibility helper (fq:
 line-finding loop runs past the last line when start == text length),
@@ -98,7 +104,7 @@ removes it from both timeline and detail display, so the link stays
 invisible. conversation/show returns the reply array its parser
 expects; related/retweets fallbacks return correct types.
 """
-SERVER_VERSION = "v23"
+SERVER_VERSION = "v24"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -380,6 +386,80 @@ def init_db():
                           % (col, 1 if col == "want_retweets" else 0))
         # v5: Never a seed. On an old database, the seed accounts are deleted
         # all four of them, along with their traces, once (idempotent) without touching the user's account.
+        # v24: additive migrations only (no data loss). New tables/columns
+        # for follow requests, DM groups/hidden state, username history,
+        # activity read position; extra profile/tweet/dm/list columns.
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS follow_requests(
+          requester_id INTEGER, target_id INTEGER, created_at INTEGER DEFAULT 0,
+          PRIMARY KEY(requester_id,target_id));
+        CREATE TABLE IF NOT EXISTS dm_conversations(
+          id TEXT PRIMARY KEY, name TEXT DEFAULT '', created_by INTEGER DEFAULT 0,
+          created_at INTEGER DEFAULT 0, sort_ts INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS dm_participants(
+          conv_id TEXT, user_id INTEGER, notifications_disabled INTEGER DEFAULT 0,
+          last_read_event_id INTEGER DEFAULT 0, PRIMARY KEY(conv_id,user_id));
+        CREATE TABLE IF NOT EXISTS dm_hidden(
+          user_id INTEGER, conv_id TEXT, PRIMARY KEY(user_id,conv_id));
+        CREATE TABLE IF NOT EXISTS dm_hidden_msgs(
+          user_id INTEGER, dm_id INTEGER, PRIMARY KEY(user_id,dm_id));
+        CREATE TABLE IF NOT EXISTS username_history(
+          old_name TEXT COLLATE NOCASE, user_id INTEGER, changed_at INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS activity_read(
+          user_id INTEGER PRIMARY KEY, pos INTEGER DEFAULT 0, ts INTEGER DEFAULT 0);
+        """)
+        ucols = [r[1] for r in c.execute("PRAGMA table_info(users)")]
+        for col, ddl in (("banner_removed", "INTEGER DEFAULT 0"),
+                         ("bg_ver", "INTEGER DEFAULT 0"),
+                         ("bg_use", "INTEGER DEFAULT 0"),
+                         ("birthdate_visibility", "TEXT DEFAULT 'public'"),
+                         ("birthdate_year_visibility", "TEXT DEFAULT 'public'"),
+                         ("location_place_id", "TEXT DEFAULT ''"),
+                         ("profile_location", "TEXT DEFAULT ''"),
+                         ("time_zone_name", "TEXT DEFAULT ''"),
+                         ("notif_settings", "TEXT DEFAULT ''"),
+                         ("graph_optout", "TEXT DEFAULT ''"),
+                         ("dm_last_seen", "INTEGER DEFAULT 0")):
+            if col not in ucols:
+                c.execute("ALTER TABLE users ADD COLUMN %s %s" % (col, ddl))
+        tcols = [r[1] for r in c.execute("PRAGMA table_info(tweets)")]
+        for col, ddl in (("possibly_sensitive", "INTEGER DEFAULT 0"),
+                         ("geo_lat", "REAL DEFAULT 0"), ("geo_long", "REAL DEFAULT 0"),
+                         ("place_id", "TEXT DEFAULT ''"), ("place_name", "TEXT DEFAULT ''"),
+                         ("lang", "TEXT DEFAULT ''"), ("media_tags", "TEXT DEFAULT ''")):
+            if col not in tcols:
+                c.execute("ALTER TABLE tweets ADD COLUMN %s %s" % (col, ddl))
+        dcols = [r[1] for r in c.execute("PRAGMA table_info(dms)")]
+        for col, ddl in (("conversation_id", "TEXT DEFAULT ''"),
+                         ("attachment_tweet_id", "INTEGER DEFAULT 0"),
+                         ("request_id", "TEXT DEFAULT ''")):
+            if col not in dcols:
+                c.execute("ALTER TABLE dms ADD COLUMN %s %s" % (col, ddl))
+        lcols = [r[1] for r in c.execute("PRAGMA table_info(lists)")]
+        if "slug" not in lcols:
+            c.execute("ALTER TABLE lists ADD COLUMN slug TEXT DEFAULT ''")
+        scols = [r[1] for r in c.execute("PRAGMA table_info(saved_searches)")]
+        if "position" not in scols:
+            c.execute("ALTER TABLE saved_searches ADD COLUMN position INTEGER DEFAULT 0")
+        fcols2 = [r[1] for r in c.execute("PRAGMA table_info(favorites)")]
+        if "created_at" not in fcols2:
+            c.execute("ALTER TABLE favorites ADD COLUMN created_at INTEGER DEFAULT 0")
+            c.execute("UPDATE favorites SET created_at=COALESCE("
+                      "(SELECT created_at FROM tweets WHERE tweets.id=favorites.tweet_id),0)")
+        # backfill list slugs (derived, unique per owner) without touching names
+        for _lid, _oid, _name in c.execute(
+                "SELECT id,owner_id,name FROM lists WHERE COALESCE(slug,'')=''").fetchall():
+            _base = slugify(_name) or ("list-%d" % _lid)
+            _slug, _i = _base, 2
+            while c.execute("SELECT 1 FROM lists WHERE owner_id=? AND slug=? AND id<>?",
+                            (_oid, _slug, _lid)).fetchone():
+                _slug = "%s-%d" % (_base, _i); _i += 1
+            c.execute("UPDATE lists SET slug=? WHERE id=?", (_slug, _lid))
+        if get_setting(c, "max_tweet_len") is None and \
+                c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            # stock 140 default for new installs; existing DBs keep their
+            # current (possibly unlimited/admin-set) behavior untouched
+            set_setting(c, "max_tweet_len", 140)
         remove_seed_accounts(c)
 
 # The seed accounts that used to be planted in v1–v4 only, for deletion/cleanup purposes.
@@ -615,7 +695,10 @@ def restore_backup_bytes(data):
             os.remove(DB_PATH + suffix)
         except Exception:
             pass
-    init_db()  # Seed migration/cleanup if the backup is old
+    init_db()
+    with LOCK, db() as c:
+        # v24: restored sessions are never revived; everyone logs in again
+        c.execute("DELETE FROM sessions")
     if admin_hash:
         with LOCK, db() as c:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('admin_pw_hash',?)",
@@ -662,6 +745,11 @@ def publish_due_scheduled(c):
     for r in rows:
         u = c.execute("SELECT id FROM users WHERE id=? AND COALESCE(banned,0)=0",
                       (r["user_id"],)).fetchone()
+        if not u:
+            admin_log_add(c, "scheduled_held",
+                          "Scheduled tweet %d held: author banned or missing."
+                          % r["id"])
+            continue
         if u:
             tid = next_id(c, "tweet", 700000000000000001)
             c.execute("INSERT INTO tweets(id,user_id,text,created_at,media_ids)"
@@ -777,6 +865,12 @@ def delete_user_cascade(c, uid):
                 "DELETE FROM blocks WHERE user_id=? OR target_id=?",
                 "DELETE FROM mutes WHERE user_id=? OR target_id=?",
                 "DELETE FROM saved_searches WHERE user_id=?",
+                "DELETE FROM follow_requests WHERE requester_id=? OR target_id=?",
+                "DELETE FROM dm_participants WHERE user_id=?",
+                "DELETE FROM dm_hidden WHERE user_id=?",
+                "DELETE FROM dm_hidden_msgs WHERE user_id=?",
+                "DELETE FROM username_history WHERE user_id=?",
+                "DELETE FROM activity_read WHERE user_id=?",
                 "DELETE FROM scheduled_tweets WHERE user_id=?"):
         c.execute(sql, (uid, uid) if sql.count("?") == 2 else (uid,))
     c.execute("DELETE FROM users WHERE id=?", (uid,))
@@ -795,7 +889,9 @@ def delete_all_accounts(c):
     by the caller so accounts do not unintentionally come back from an old backup."""
     n = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     for table in ("favorites", "follows", "sessions", "dms", "list_members",
-                  "list_subscribers", "scheduled_tweets",
+                  "list_subscribers", "scheduled_tweets", "follow_requests",
+                  "dm_participants", "dm_conversations", "dm_hidden",
+                  "dm_hidden_msgs", "username_history", "activity_read",
                   "lists", "blocks", "mutes", "saved_searches", "tweets",
                   "media", "users"):
         c.execute("DELETE FROM %s" % table)
@@ -839,41 +935,63 @@ def user_obj(c, u, me_id=None):
                                 (uid, me_id)).fetchone() is not None
     aver = u["avatar_ver"] if "avatar_ver" in u.keys() else 0
     bver = u["banner_ver"] if "banner_ver" in u.keys() else 0
-    img = "%s/img/avatar/%d%s.png" % (public_base(), uid, "_v%d" % aver if aver else "")
-    banner = "%s/img/banner/%d%s.png" % (public_base(), uid, "_v%d" % bver if bver else "")
+    img = "%s/img/avatar/%d%s_normal.png" % (public_base(), uid, "_v%d" % aver if aver else "")
+    # v24: no uploaded banner (or banner removed) -> null, so the client
+    # offers "add banner"; an uploaded banner keeps its versioned URL.
+    banner = ("%s/img/banner/%d%s.png" % (public_base(), uid, "_v%d" % bver if bver else "")
+              if bver and not _col(u, "banner_removed", 0) else None)
+    bgver = _col(u, "bg_ver", 0) or 0
+    bg_url = ("%s/img/background/%d_v%d.png" % (public_base(), uid, bgver)) if bgver else None
     user_url = (u["url"] if "url" in u.keys() else "") or ""
-    media_count = c.execute("SELECT COUNT(*) FROM tweets WHERE user_id=? AND media_ids<>''",
-                            (uid,)).fetchone()[0]
+    media_count = sum(len([x for x in (r[0] or "").split(",") if x.strip()])
+                      for r in c.execute("SELECT media_ids FROM tweets WHERE user_id=?"
+                                         " AND media_ids<>''", (uid,)))
     listed = c.execute("SELECT COUNT(*) FROM list_members WHERE user_id=?",
                        (uid,)).fetchone()[0]
     protected = bool(u["protected"]) if "protected" in u.keys() else False
     pinned = u["pinned_tweet_id"] if "pinned_tweet_id" in u.keys() else 0
+    _blocked_by = bool(me_id and me_id != uid and c.execute(
+        "SELECT 1 FROM blocks WHERE user_id=? AND target_id=?",
+        (uid, me_id)).fetchone())
+    _frow = c.execute("SELECT * FROM follows WHERE follower_id=? AND followee_id=?",
+                      (me_id, uid)).fetchone() if me_id and me_id != uid else None
+    _desc = u["description"] or ""
+    _bd = birthdate_obj(u)
     return {
         "id": uid, "id_str": str(uid), "name": u["name"], "screen_name": u["screen_name"],
         "location": u["location"] or "", "description": u["description"] or "",
         "url": user_url or None, "url_https": user_url or None,
-        "entities": {"description": {"urls": []},
+        "entities": {"description": entities_for(_desc, c),
                      "url": {"urls": ([{"url": user_url, "expanded_url": user_url,
-                                        "display_url": user_url, "indices": [0, len(user_url)]}]
+                                        "display_url": re.sub(r"^https?://", "", user_url),
+                                        "indices": [0, _utf16_len(user_url)]}]
                                       if user_url else [])}},
         "protected": protected, "followers_count": followers, "friends_count": friends,
         "listed_count": listed, "created_at": tw_date(u["created_at"]),
-        "favourites_count": favs, "utc_offset": 10800, "time_zone": "Riyadh",
+        "favourites_count": favs, "utc_offset": 10800, "time_zone": (_col(u, "time_zone_name", "") or "Riyadh"),
         "geo_enabled": bool(u["geo_enabled"]) if "geo_enabled" in u.keys() else False, "verified": bool(u["verified"]), "statuses_count": statuses,
-        "media_count": media_count, "lang": "ar", "contributors_enabled": False,
+        "media_count": media_count, "lang": (_col(u, "language", "") or DEFAULT_LANG), "contributors_enabled": False,
         "is_translator": False, "is_translation_enabled": False,
-        "profile_background_color": "1DA1F2", "profile_background_image_url": None,
-        "profile_background_image_url_https": None, "profile_background_tile": False,
+        "profile_background_color": "1DA1F2", "profile_background_image_url": bg_url,
+        "profile_background_image_url_https": bg_url, "profile_background_tile": False,
         "profile_image_url": img, "profile_image_url_https": img,
         "profile_banner_url": banner,
         "profile_link_color": "1DA1F2", "profile_sidebar_border_color": "C0DEED",
         "profile_sidebar_fill_color": "DDEEF6", "profile_text_color": "333333",
-        "profile_use_background_image": True, "has_extended_profile": False,
+        "profile_use_background_image": bool(bg_url), "has_extended_profile": bool(_bd),
         "default_profile": False, "default_profile_image": not bool(aver),
-        "following": following, "follow_request_sent": False, "notifications": False,
-        "followed_by": followed_by, "blocking": blocking, "blocked_by": False,
-        "muting": muting, "can_dm": True, "can_media_tag": True,
-        "want_retweets": True, "advertiser_account_type": "none",
+        "following": following,
+        "follow_request_sent": follow_requested(c, me_id, uid),
+        "notifications": bool(_frow["notifications"]) if _frow is not None and "notifications" in _frow.keys() else False,
+        "followed_by": followed_by, "blocking": blocking, "blocked_by": _blocked_by,
+        "muting": muting,
+        "can_dm": dm_allowed(c, me_id, u) if me_id else False,
+        "can_media_tag": media_tag_allowed(c, me_id, u) if me_id else False,
+        "want_retweets": bool(_frow["want_retweets"]) if _frow is not None and "want_retweets" in _frow.keys() else True,
+        "extended_profile": ({"id": uid, "birthdate": _bd} if _bd else None),
+        "profile_location": ({"id": _col(u, "location_place_id", "") or "",
+                              "name": _col(u, "profile_location", "") or (u["location"] or "")}
+                             if (_col(u, "profile_location", "") or _col(u, "location_place_id", "")) else None), "advertiser_account_type": "none",
         "pinned_tweet_ids": [pinned] if pinned else [], "fast_followers_count": 0,
     }
 
@@ -891,20 +1009,59 @@ def _utf16_len(s):
     return len(s.encode("utf-16-le")) // 2
 
 def entities_for(text, c=None):
-    hashtags, mentions = [], []
+    """v24: real entities with UTF-16 indices. Hashtags stop at punctuation,
+    mentions are not matched inside emails, $SYMBOLS and URLs are populated."""
+    text = text or ""
+    hashtags, mentions, symbols, urls = [], [], [], []
+    url_spans = []
+    for m in re.finditer(r"https?://[^\s<>\"']+|www\.[^\s<>\"']+", text):
+        raw = m.group(0)
+        trimmed = raw.rstrip(".,;:!?\u060c\u061b\u061f")
+        while trimmed.endswith(")") and trimmed.count("(") < trimmed.count(")"):
+            trimmed = trimmed[:-1]
+        if not trimmed:
+            continue
+        end = m.start() + len(trimmed)
+        expanded = trimmed if trimmed.startswith("http") else "http://" + trimmed
+        display = re.sub(r"^https?://(www\.)?", "", expanded)
+        if len(display) > 30:
+            display = display[:27] + "\u2026"
+        urls.append({"url": trimmed, "expanded_url": expanded,
+                     "display_url": display,
+                     "indices": [_utf16_len(text[:m.start()]),
+                                 _utf16_len(text[:end])]})
+        url_spans.append((m.start(), end))
+    def _in_url(pos):
+        return any(a <= pos < b for a, b in url_spans)
     for m in re.finditer(r"#([^\s#]+)", text):
-        hashtags.append({"text": m.group(1), "indices": [_utf16_len(text[:m.start()]), _utf16_len(text[:m.end()])]})
-    for m in re.finditer(r"@([A-Za-z0-9_]{1,30})", text):
+        tag = re.match(r"[\w\u0600-\u06ff]+", m.group(1), re.U)
+        if not tag or tag.group(0).isdigit() or _in_url(m.start()):
+            continue
+        name = tag.group(0)
+        hashtags.append({"text": name,
+                         "indices": [_utf16_len(text[:m.start()]),
+                                     _utf16_len(text[:m.start() + 1 + len(name)])]})
+    for m in re.finditer(r"(?<![A-Za-z0-9_@.])@([A-Za-z0-9_]{1,30})", text):
+        if _in_url(m.start()):
+            continue
         mu = c.execute("SELECT id,name FROM users WHERE screen_name=? COLLATE NOCASE",
                        (m.group(1),)).fetchone() if c else None
         mentions.append({"screen_name": m.group(1),
                          "name": mu["name"] if mu else m.group(1),
                          "id": mu["id"] if mu else 0,
                          "id_str": str(mu["id"]) if mu else "0",
-                         "indices": [_utf16_len(text[:m.start()]), _utf16_len(text[:m.end()])]})
-    return {"hashtags": hashtags, "symbols": [], "user_mentions": mentions, "urls": []}
+                         "indices": [_utf16_len(text[:m.start()]),
+                                     _utf16_len(text[:m.end()])]})
+    for m in re.finditer(r"(?<![A-Za-z0-9_])\$([A-Za-z]{1,6})\b", text):
+        if _in_url(m.start()):
+            continue
+        symbols.append({"text": m.group(1).upper(),
+                        "indices": [_utf16_len(text[:m.start()]),
+                                    _utf16_len(text[:m.end()])]})
+    return {"hashtags": hashtags, "symbols": symbols,
+            "user_mentions": mentions, "urls": urls}
 
-def tweet_obj(c, t, me_id=None):
+def tweet_obj(c, t, me_id=None, _depth=0, include_my_retweet=False):
     u = c.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
     # v13: displayed = the admin base + real engagement, so a real like
     # adds on top of the set number and does not cancel it out.
@@ -931,6 +1088,19 @@ def tweet_obj(c, t, me_id=None):
         if _orig and _orig[0]:
             _clean_ids += [x for x in _orig[0].split(",") if x.strip()]
     clean_text = clean_media_text(t["text"], _clean_ids)
+    clean_text = strip_quote_url(clean_text, _col(t, "quoted_status_id", 0))
+    _orig_row = c.execute("SELECT * FROM tweets WHERE id=?",
+                          (t["retweet_of"],)).fetchone() if t["retweet_of"] else None
+    if _orig_row is not None:
+        fav_count = c.execute("SELECT COUNT(*) FROM favorites WHERE tweet_id=?",
+                              (_orig_row["id"],)).fetchone()[0] + (_col(_orig_row, "admin_fav_base", 0) or 0)
+        rt_count = c.execute("SELECT COUNT(*) FROM tweets WHERE retweet_of=?",
+                             (_orig_row["id"],)).fetchone()[0] + (_col(_orig_row, "admin_rt_base", 0) or 0)
+        favorited = bool(me_id and c.execute(
+            "SELECT 1 FROM favorites WHERE user_id=? AND tweet_id=?",
+            (me_id, _orig_row["id"])).fetchone())
+        if me_id and t["user_id"] == me_id:
+            retweeted = True
     display_text, _token, _token_start = media_token_text(clean_text, media_ids[:4])
     obj = {
         "id": t["id"], "id_str": str(t["id"]), "text": display_text,
@@ -943,23 +1113,43 @@ def tweet_obj(c, t, me_id=None):
         "in_reply_to_user_id_str": str(t["in_reply_to_user_id"]) if t["in_reply_to_user_id"] else None,
         "in_reply_to_screen_name": reply_user["screen_name"] if reply_user else None,
         "user": user_obj(c, u, me_id) if u else {},
-        "geo": None, "coordinates": None, "place": None, "contributors": None,
-        "is_quote_status": False, "retweet_count": rt_count, "favorite_count": fav_count,
+        "geo": ({"type": "Point", "coordinates": [_col(t, "geo_lat", 0), _col(t, "geo_long", 0)]}
+                if _col(t, "geo_lat", 0) or _col(t, "geo_long", 0) else None),
+        "coordinates": ({"type": "Point", "coordinates": [_col(t, "geo_long", 0), _col(t, "geo_lat", 0)]}
+                        if _col(t, "geo_lat", 0) or _col(t, "geo_long", 0) else None),
+        "place": ({"id": _col(t, "place_id", "") or "", "name": _col(t, "place_name", "") or "",
+                   "full_name": _col(t, "place_name", "") or "", "place_type": "city",
+                   "country": "", "country_code": "", "url": ""}
+                  if (_col(t, "place_id", "") or _col(t, "place_name", "")) else None),
+        "contributors": None,
+        "is_quote_status": bool(_col(t, "quoted_status_id", 0)),
+        "is_quoted_status": bool(_col(t, "quoted_status_id", 0)),
+        "retweet_count": rt_count, "favorite_count": fav_count,
         "entities": entities_for(clean_text, c), "favorited": favorited,
-        "retweeted": retweeted, "possibly_sensitive": False, "lang": "ar",
+        "retweeted": retweeted,
+        "possibly_sensitive": bool(_col(t, "possibly_sensitive", 0)),
+        "lang": (_col(t, "lang", "") or detect_lang(clean_text)),
     }
-    if "quoted_status_id" in t.keys() and t["quoted_status_id"]:
+    if _col(t, "quoted_status_id", 0):
+        obj["quoted_status_id"] = t["quoted_status_id"]
+        obj["quoted_status_id_str"] = str(t["quoted_status_id"])
         orig = c.execute("SELECT * FROM tweets WHERE id=?",
                          (t["quoted_status_id"],)).fetchone()
-        if orig:
-            obj["is_quote_status"] = True
-            obj["quoted_status_id"] = orig["id"]
-            obj["quoted_status_id_str"] = str(orig["id"])
-            obj["quoted_status"] = tweet_obj(c, orig, me_id)
+        if orig and _depth < 3 and can_view_tweet(c, me_id, orig):
+            obj["quoted_status"] = tweet_obj(c, orig, me_id, _depth + 1)
+        else:
+            # deleted/protected/too-deep quote: id kept, tombstone null
+            obj["quoted_status"] = None
     if t["retweet_of"]:
         orig = c.execute("SELECT * FROM tweets WHERE id=?", (t["retweet_of"],)).fetchone()
-        if orig:
-            obj["retweeted_status"] = tweet_obj(c, orig, me_id)
+        if orig and can_view_tweet(c, me_id, orig):
+            obj["retweeted_status"] = tweet_obj(c, orig, me_id, _depth + 1)
+    if include_my_retweet and me_id:
+        _target = t["retweet_of"] or t["id"]
+        _myrt = c.execute("SELECT id FROM tweets WHERE user_id=? AND retweet_of=?",
+                          (me_id, _target)).fetchone()
+        if _myrt:
+            obj["current_user_retweet"] = {"id": _myrt[0], "id_str": str(_myrt[0])}
     if media_ids:
         media = [media_entity(c, mid, display_text, _token, _token_start) for mid in media_ids[:4]]
         obj["entities"]["media"] = media
@@ -1120,7 +1310,7 @@ def sniff_media(data):
 def media_file_path(mid, ext=None):
     if ext:
         return os.path.join(DATA_DIR, "media_%s.%s" % (mid, ext))
-    for e in ("jpg", "png", "gif", "mp4", "webp", "bin", "img"):
+    for e in ("jpg", "png", "gif", "mp4", "webp", "heic", "mov", "bin", "img"):
         fp = os.path.join(DATA_DIR, "media_%s.%s" % (mid, e))
         if os.path.exists(fp):
             return fp
@@ -1206,7 +1396,7 @@ def media_entity(c, mid, text="", token=None, token_start=None):
            "display_url": token.split("://", 1)[1], "expanded_url": file_url,
            "type": typ,
            "ext_alt_text": (row["alt_text"] if row and "alt_text" in row.keys() else "") or None,
-           "sizes": {"thumb": {"w": 150, "h": max(1, int(150*h/w)) if w else 150, "resize": "crop"},
+           "sizes": {"thumb": {"w": 150, "h": 150, "resize": "crop"},
                      "small": scaled(340), "medium": scaled(600), "large": scaled(1024)}}
     if typ in ("video", "animated_gif"):
         import math as _math
@@ -1214,7 +1404,7 @@ def media_entity(c, mid, text="", token=None, token_start=None):
         ent["video_info"] = {
             "aspect_ratio": [w//g, h//g], "duration_millis": dur,
             "variants": [{"bitrate": 832000,
-                          "content_type": "video/mp4" if typ == "video" else "image/gif",
+                          "content_type": ("video/mp4" if typ == "video" else "image/gif"),
                           "url": file_url}]}
     return ent
 
@@ -1236,27 +1426,262 @@ def clean_screen_name(raw):
     s = re.sub(r"[^A-Za-z0-9_]", "_", s)[:15].strip("_") or "local_user"
     return s
 
+def _trend_data(c, limit=10):
+    """Distinct non-RT tweets per hashtag; first-seen time kept stable."""
+    counts, first = {}, {}
+    for (tid, text, created) in c.execute(
+            "SELECT t.id,t.text,t.created_at FROM tweets t JOIN users u ON u.id=t.user_id"
+            " WHERE COALESCE(u.banned,0)=0 AND COALESCE(u.protected,0)=0"
+            " AND COALESCE(t.retweet_of,0)=0 ORDER BY t.id ASC LIMIT 2000"):
+        seen = set()
+        for m in re.finditer(r"#([^\s#]+)", text or ""):
+            tag = re.match(r"[\w\u0600-\u06ff]+", m.group(1), re.U)
+            if not tag or tag.group(0).isdigit():
+                continue
+            name = "#" + tag.group(0)
+            if name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            _key = next((k for k in counts if k.lower() == name.lower()), name)
+            counts[_key] = counts.get(_key, 0) + 1
+            if _key not in first:
+                first[_key] = created or int(time.time())
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [(name, n, first.get(name, int(time.time()))) for name, n in ranked]
 def local_trends(c, limit=10):
-    """Real trends from hashtags in existing tweets only (v5: no
-    fake list). With no hashtags = an empty list in the correct format."""
-    counts = {}
-    for (text,) in c.execute(
-            "SELECT t.text FROM tweets t JOIN users u ON u.id=t.user_id"
-            " WHERE COALESCE(u.banned,0)=0 ORDER BY t.id DESC LIMIT 500"):
-        for tag in re.findall(r"#([^\s#]+)", text or ""):
-            name = "#" + tag
-            counts[name] = counts.get(name, 0) + 1
-    return sorted(counts, key=lambda t: (-counts[t], t))[:limit]
-
+    return [name for name, _n, _f in _trend_data(c, limit)]
 def local_trend_counts(c, limit=10):
-    counts = {}
-    for (text,) in c.execute(
-            "SELECT t.text FROM tweets t JOIN users u ON u.id=t.user_id"
-            " WHERE COALESCE(u.banned,0)=0 ORDER BY t.id DESC LIMIT 500"):
-        for tag in re.findall(r"#([^\s#]+)", text or ""):
-            name = "#" + tag
-            counts[name] = counts.get(name, 0) + 1
-    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [(name, n) for name, n, _f in _trend_data(c, limit)]
+
+# ---------- v24 helpers ----------
+DEFAULT_LANG = "en"
+RESERVED_USERNAMES = ["admin", "twitter", "support", "help", "api", "oauth",
+                      "settings", "login", "signup", "search", "home",
+                      "messages", "notifications", "discover", "moments",
+                      "about", "tos", "privacy", "local", "root", "system",
+                      "twitterlocal", "xxxxxthefox"]
+V24_MSG = {'protected': 'This account is protected. Follow it to see its tweets.', 'blocked': 'You cannot do that with an account you blocked or that blocked you.', 'self': 'You cannot do that to your own account.', 'banned_user': 'That account is suspended on this local server.', 'reserved': 'That username is reserved on this local server.', 'closed': 'Registration is closed on this local server.', 'name_empty': 'Name cannot be empty.', 'url_bad': 'That URL is not valid.', 'image_format': 'Profile images must be JPG, PNG or GIF. WebP/HEIC are not supported here.', 'image_truncated': 'That image file is incomplete or damaged. Choose it again.', 'image_dims': 'That image is too large (over 10000 pixels).', 'heic': 'HEIC photos are not supported by this app. Convert the photo to JPG first.', 'duplicate': 'You already posted that tweet.', 'reply_missing': 'The tweet you replied to does not exist.', 'quote_missing': 'The tweet you quoted does not exist.', 'media_mixed': 'Some attached media did not finish uploading or belongs to another account. Nothing was posted; try again.', 'media_many': 'You can attach at most 4 photos.', 'media_other': 'Attached media belongs to another account.', 'dm_none': 'This account does not accept direct messages from you.', 'dm_self': 'You cannot message yourself.', 'list_name': 'List name must be 1-25 characters.', 'list_mode': 'List mode must be public or private.', 'list_private': 'That list is private.', 'saved_empty': 'Search query cannot be empty.', 'renamed': 'That username was changed. Log in with the new username.', 'pw_short': 'Password must be at least 6 characters.', 'pw_current': 'Current password is incorrect.', 'email_bad': 'Please enter a valid email address.', 'unpin_wrong': 'That tweet is not pinned.', 'not_found_user': 'User not found.', 'not_found_list': 'List not found.', 'dm_conv': 'Conversation not found.', 'auth': 'Could not authenticate you.'}
+def vm(k):
+    return V24_MSG.get(k, k)
+def _col(row, name, default=None):
+    try:
+        if row is not None and name in row.keys() and row[name] is not None:
+            return row[name]
+    except Exception:
+        pass
+    return default
+def slugify(name):
+    s = re.sub(r"[^A-Za-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+    return s[:25].strip("-")
+def utf16_truncate(s, units):
+    s = s or ""
+    if _utf16_len(s) <= units:
+        return s
+    out = s.encode("utf-16-le")[:units * 2].decode("utf-16-le", "ignore")
+    return out[:-1] if out and 0xD800 <= ord(out[-1]) <= 0xDBFF else out
+def strip_controls(s, keep_newline=False):
+    pat = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]" if keep_newline else r"[\x00-\x1f\x7f]"
+    return re.sub(pat, "", s or "")
+def detect_lang(text):
+    t = text or ""
+    if re.search(r"[\u0600-\u06ff]", t):
+        return "ar"
+    if re.search(r"[A-Za-z]", t):
+        return "en"
+    return "und"
+def follows(c, a, b):
+    return bool(a and b and c.execute(
+        "SELECT 1 FROM follows WHERE follower_id=? AND followee_id=?",
+        (a, b)).fetchone())
+def blocked_pair(c, a, b):
+    """(a blocks b, b blocks a)"""
+    if not a or not b:
+        return (False, False)
+    return (bool(c.execute("SELECT 1 FROM blocks WHERE user_id=? AND target_id=?",
+                           (a, b)).fetchone()),
+            bool(c.execute("SELECT 1 FROM blocks WHERE user_id=? AND target_id=?",
+                           (b, a)).fetchone()))
+def follow_requested(c, a, b):
+    try:
+        return bool(a and b and c.execute(
+            "SELECT 1 FROM follow_requests WHERE requester_id=? AND target_id=?",
+            (a, b)).fetchone())
+    except Exception:
+        return False
+def can_view_author(c, me_id, author):
+    """Protected/blocked/banned enforcement for reading an author's tweets."""
+    if author is None:
+        return False
+    if is_banned(author):
+        return False
+    aid = author["id"]
+    if me_id and me_id == aid:
+        return True
+    ab, ba = blocked_pair(c, me_id, aid)
+    if ab or ba:
+        return False
+    if _col(author, "protected", 0):
+        return follows(c, me_id, aid)
+    return True
+def can_view_tweet(c, me_id, t):
+    if t is None:
+        return False
+    author = c.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
+    if not can_view_author(c, me_id, author):
+        return False
+    if t["retweet_of"]:
+        orig = c.execute("SELECT * FROM tweets WHERE id=?",
+                         (t["retweet_of"],)).fetchone()
+        if orig is None:
+            return False
+        oa = c.execute("SELECT * FROM users WHERE id=?",
+                       (orig["user_id"],)).fetchone()
+        if not can_view_author(c, me_id, oa):
+            return False
+    return True
+def muted_ids(c, me_id):
+    if not me_id:
+        return set()
+    return {r[0] for r in c.execute(
+        "SELECT target_id FROM mutes WHERE user_id=?", (me_id,))}
+def dm_allowed(c, sender_id, recipient):
+    """Whether sender may DM recipient under recipient's allow_dms_from."""
+    if recipient is None or not sender_id:
+        return False
+    rid = recipient["id"]
+    if sender_id == rid:
+        return True
+    if is_banned(recipient):
+        return False
+    ab, ba = blocked_pair(c, sender_id, rid)
+    if ab or ba:
+        return False
+    mode = str(_col(recipient, "allow_dms_from", "following") or "following").lower()
+    if mode == "all":
+        return True
+    if mode == "none":
+        return False
+    if mode == "followers":
+        return follows(c, sender_id, rid)
+    # "following" (stock default): people the recipient follows may DM them;
+    # someone the recipient follows back / follows is the normal local case.
+    return follows(c, rid, sender_id)
+def media_tag_allowed(c, tagger_id, target):
+    if target is None or not tagger_id:
+        return False
+    if tagger_id == target["id"]:
+        return True
+    ab, ba = blocked_pair(c, tagger_id, target["id"])
+    if ab or ba:
+        return False
+    mode = str(_col(target, "allow_media_tagging", "all") or "all").lower()
+    if mode == "none":
+        return False
+    if mode == "following":
+        return follows(c, target["id"], tagger_id)
+    return True
+def validate_image_bytes(data, profile=False):
+    """(ok, reason). Rejects truncated/absurd images; avatar/banner accept
+    jpg/png/gif only (webp/heic rejected with a clear error)."""
+    if not data:
+        return False, "empty"
+    typ, ctype, ext, w, h, dur = sniff_media(data)
+    if profile and ctype not in ("image/jpeg", "image/png", "image/gif"):
+        return False, "format"
+    if ctype == "image/heic":
+        return False, "heic"
+    if ctype == "application/octet-stream":
+        return False, "format"
+    if typ in ("photo", "animated_gif"):
+        if w > 10000 or h > 10000:
+            return False, "dimensions"
+        if ctype in ("image/jpeg", "image/png", "image/gif") and (not w or not h):
+            return False, "truncated"
+        if ctype == "image/jpeg" and not data.rstrip(b"\x00\r\n\t ").endswith(b"\xff\xd9"):
+            return False, "truncated"
+        if ctype == "image/png" and b"IEND" not in data[-64:]:
+            return False, "truncated"
+        if ctype == "image/gif" and not data.rstrip(b"\x00\r\n\t ").endswith(b";"):
+            return False, "truncated"
+    return True, ""
+STATUS_URL_RE = re.compile(
+    r"(?:https?://[^\s/]+(?:/[^\s]*)?|pic\.local)/status(?:es)?/(\d+)"
+    r"|https?://[^\s/]+/[A-Za-z0-9_]{1,30}/status/(\d+)"
+    r"|https?://pic\.local/(\d+)", re.I)
+def extract_quote_url(text):
+    """Trailing status URL (any host) -> (quoted_id, text_without_url).
+    The app quotes by appending the status URL to the compose text."""
+    t = (text or "").rstrip()
+    m = re.search(r"(?:^|\s)(\S+)$", t)
+    if not m:
+        return 0, text
+    token = m.group(1)
+    mm = re.match(r"(?:https?://[^\s/]+)?/(?:[A-Za-z0-9_]{1,30}/)?status(?:es)?/(\d+)/?$",
+                  token, re.I) or re.match(
+                  r"https?://[^\s/]+/[A-Za-z0-9_]{1,30}/status/(\d+)/?$", token, re.I)
+    if not mm:
+        return 0, text
+    return int(mm.group(1)), t[:m.start(1)].rstrip()
+def strip_quote_url(text, quoted_id):
+    if not quoted_id or not text:
+        return text
+    qid, stripped = extract_quote_url(text)
+    return stripped if qid == quoted_id else text
+def search_match(text, author_sn, q):
+    """Basic operators: from:user, OR, -term, "phrase", #tag, plain terms AND."""
+    t = (text or "").lower()
+    q = (q or "").strip()
+    if not q:
+        return False
+    for alt in re.split(r"\s+OR\s+", q):
+        ok = True
+        rest = alt
+        for phrase in re.findall(r'"([^"]+)"', alt):
+            if phrase.lower() not in t:
+                ok = False
+            rest = rest.replace('"%s"' % phrase, " ")
+        for tok in rest.split():
+            low = tok.lower()
+            if low.startswith("from:"):
+                if (author_sn or "").lower() != low[5:].lstrip("@"):
+                    ok = False
+            elif low.startswith("-") and len(low) > 1:
+                if low[1:] in t:
+                    ok = False
+            elif low.startswith("#"):
+                if not re.search(r"#" + re.escape(low[1:]) + r"(?![\w])", t, re.U):
+                    ok = False
+            elif low not in t:
+                ok = False
+        if ok:
+            return True
+    return False
+def paginate_users(c, rows, p, me_id):
+    count = max(1, min(safe_int(p.get("count"), 100) or 100, 200))
+    cursor = safe_int(p.get("cursor"), -1)
+    start = cursor if cursor and cursor > 0 else 0
+    page = rows[start:start + count]
+    nxt = start + count if start + count < len(rows) else 0
+    return page, nxt
+def cursor_obj(page_users, nxt):
+    return {"users": page_users, "next_cursor": nxt, "next_cursor_str": str(nxt),
+            "previous_cursor": 0, "previous_cursor_str": "0"}
+def record_username_change(c, uid, old, new):
+    if old and new and old.lower() != new.lower():
+        try:
+            c.execute("INSERT INTO username_history(old_name,user_id,changed_at)"
+                      " VALUES(?,?,?)", (old, uid, int(time.time())))
+        except Exception:
+            pass
+def birthdate_obj(u):
+    raw = str(_col(u, "birthdate", "") or "")
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+    if not m:
+        return None
+    return {"day": int(m.group(3)), "month": int(m.group(2)),
+            "year": int(m.group(1)),
+            "visibility": _col(u, "birthdate_visibility", "public") or "public",
+            "year_visibility": _col(u, "birthdate_year_visibility", "public") or "public"}
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1541,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def tweets_query(self, c, p, where="", args=()):
+    def tweets_query(self, c, p, where="", args=(), me_id=None, social=False, home=False):
         count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
         # Tweets from banned accounts are hidden from all timelines and search
         sql = ("SELECT * FROM tweets WHERE user_id IN"
@@ -1566,8 +1991,40 @@ class Handler(BaseHTTPRequestHandler):
             # cursor the rich timeline = the last id appeared; the next one is older than it
             sql += " AND id<?" if p.get("cursor") and not p.get("max_id") else " AND id<=?"
             a.append(max_id)
-        sql += " ORDER BY id DESC LIMIT ?"; a.append(count)
-        return c.execute(sql, a).fetchall()
+        sql += " ORDER BY id DESC LIMIT ?"
+        a.append(count * 6 if (social or home) else count)
+        rows = c.execute(sql, a).fetchall()
+        if social or home:
+            muted = muted_ids(c, me_id)
+            followed = {r[0] for r in c.execute(
+                "SELECT followee_id FROM follows WHERE follower_id=?",
+                (me_id,))} if me_id else set()
+            no_rt = {r[0] for r in c.execute(
+                "SELECT followee_id FROM follows WHERE follower_id=?"
+                " AND COALESCE(want_retweets,1)=0", (me_id,))} if me_id else set()
+            out = []
+            for t in rows:
+                if not can_view_tweet(c, me_id, t):
+                    continue
+                if t["user_id"] in muted and t["user_id"] != me_id:
+                    continue
+                if home and me_id:
+                    if t["user_id"] == me_id:
+                        pass
+                    elif t["user_id"] in followed:
+                        if t["retweet_of"] and t["user_id"] in no_rt:
+                            continue
+                        reply_to = t["in_reply_to_user_id"] or 0
+                        if reply_to and reply_to not in followed \
+                                and reply_to != me_id and reply_to != t["user_id"]:
+                            continue
+                    else:
+                        continue
+                out.append(t)
+                if len(out) >= count:
+                    break
+            return out
+        return rows
 
     def find_user(self, c, p):
         if p.get("user_id"):
@@ -1585,11 +2042,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def create_local_user(self, c, screen_name, name, password, email="", phone=""):
         uid = next_id(c, "user", 2001)
-        c.execute("INSERT INTO users(id,screen_name,name,description,location,pw_hash,created_at,email,phone)"
-                  " VALUES(?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO users(id,screen_name,name,description,location,pw_hash,created_at,email,phone,language)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?)",
                   (uid, screen_name, (name or screen_name)[:50],
                    "A local account on this device", "", hash_pw(password),
-                   int(time.time()), email or "", phone or ""))
+                   int(time.time()), email or "", phone or "", DEFAULT_LANG))
         # v5: No seed accounts, so no automatic follows; the account starts clean.
         return c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
 
@@ -1623,15 +2080,21 @@ class Handler(BaseHTTPRequestHandler):
             u = c.execute("SELECT * FROM users WHERE screen_name=? COLLATE NOCASE",
                           (sn,)).fetchone()
             if u is None:
+                _renamed = c.execute(
+                    "SELECT user_id FROM username_history WHERE old_name=? COLLATE NOCASE",
+                    (ident.lstrip("@"),)).fetchone()
+                if _renamed:
+                    return None, (401, vm("renamed"), 32)
+                if sn.lower() in RESERVED_USERNAMES:
+                    return None, (403, vm("reserved"), 195)
                 if not registration_open(c) or \
                         cfg_bool(c, "maintenance_mode", False):
                     return None, (403, "Registration is temporarily closed by the administration of "
                                   "the local server. Existing accounts log in normally.", 261)
-                if HOSTED and len(password) < 6:
-                    # Creating a new account online via direct login
-                    # is subject to the same registration limit (6+); local remains exactly as it is.
-                    return None, (403, "Password must be at least 6 characters "
-                                  "on this server.", 32)
+                if len(password) < 6:
+                    # New creation only (existing short-password accounts
+                    # still log in above); local and hosted alike.
+                    return None, (403, vm("pw_short"), 32)
                 if not allow_create:
                     return None, (401, "Wrong username or password for this local "
                                   "account. If you forgot it, reset it from the "
@@ -1668,42 +2131,287 @@ class Handler(BaseHTTPRequestHandler):
                 "login_verification_request_type": 0,
                 "login_verification_request_cause": 0}
 
-    def dm_entry(self, c, d):
-        conv = "%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"])))
-        _dm_ids = [x for x in (d["media_ids"] or "").split(",") if x.strip()] \
-            if "media_ids" in d.keys() and d["media_ids"] else []
-        _dm_clean = clean_media_text(d["text"], _dm_ids)
-        _dm_text, _dm_token, _dm_start = media_token_text(_dm_clean, _dm_ids)
+
+    # ---- v24 list/activity/DM helpers ----
+    def find_list(self, c, p):
+        lid = safe_int(p.get("list_id"))
+        if lid:
+            return c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone()
+        slug = (p.get("slug") or "").strip()
+        if slug:
+            owner = None
+            if p.get("owner_id"):
+                owner = c.execute("SELECT * FROM users WHERE id=?",
+                                  (safe_int(p["owner_id"]),)).fetchone()
+            elif p.get("owner_screen_name"):
+                owner = c.execute(
+                    "SELECT * FROM users WHERE screen_name=? COLLATE NOCASE",
+                    (p["owner_screen_name"].lstrip("@"),)).fetchone()
+            if owner:
+                row = c.execute("SELECT * FROM lists WHERE owner_id=? AND slug=?",
+                                (owner["id"], slug)).fetchone()
+                if row:
+                    return row
+                # legacy lists whose slug was never backfilled
+                for r in c.execute("SELECT * FROM lists WHERE owner_id=?",
+                                   (owner["id"],)).fetchall():
+                    if slugify(r["name"]) == slug:
+                        return r
+        return None
+    def list_visible(self, c, lst, me_id):
+        if lst is None:
+            return False
+        if (lst["mode"] or "public") != "private":
+            return True
+        return bool(me_id and lst["owner_id"] == me_id)
+    def activity_items(self, c, me, me_id, kind, p):
+        """Activity array items: mentions/replies/likes/RTs/follows."""
+        if not me:
+            return []
+        muted = muted_ids(c, me_id)
+        followed = {r[0] for r in c.execute(
+            "SELECT followee_id FROM follows WHERE follower_id=?", (me_id,))}
+        items = []
+        def add(action, event, ts, pos, sources, targets, tobjs):
+            src = [u for u in sources if u and u["id"] not in muted
+                   and not is_banned(u)]
+            if not src:
+                return
+            items.append({
+                "action": action, "event": event,
+                "created_at": tw_date(ts or int(time.time())),
+                "max_position": int(pos), "min_position": int(pos),
+                "sources": [user_obj(c, u, me_id) for u in src],
+                "targets": [user_obj(c, u, me_id) for u in targets if u],
+                "target_objects": tobjs,
+                "sources_size": len(src)})
+        def user(uid):
+            return c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if kind == "about_me":
+            # likes / RTs / replies / mentions of me, follows of me
+            for t in c.execute(
+                    "SELECT t.* FROM tweets t WHERE t.user_id=? ORDER BY t.id DESC"
+                    " LIMIT 100", (me_id,)).fetchall():
+                for f in c.execute(
+                        "SELECT user_id, COALESCE(created_at,0) FROM favorites"
+                        " WHERE tweet_id=? AND user_id<>?", (t["id"], me_id)).fetchall():
+                    add("favorite", "favorite", f[1] or t["created_at"],
+                        t["id"], [user(f[0])], [me], [tweet_obj(c, t, me_id)])
+                for rt in c.execute(
+                        "SELECT * FROM tweets WHERE retweet_of=? AND user_id<>?",
+                        (t["id"], me_id)).fetchall():
+                    if can_view_tweet(c, me_id, rt):
+                        add("retweet", "retweet", rt["created_at"], rt["id"],
+                            [user(rt["user_id"])], [me], [tweet_obj(c, t, me_id)])
+            for t in c.execute(
+                    "SELECT * FROM tweets WHERE user_id<>? AND retweet_of=0"
+                    " ORDER BY id DESC LIMIT 300", (me_id,)).fetchall():
+                if not can_view_tweet(c, me_id, t):
+                    continue
+                if t["in_reply_to_user_id"] == me_id:
+                    add("reply", "reply", t["created_at"], t["id"],
+                        [user(t["user_id"])], [me], [tweet_obj(c, t, me_id)])
+                else:
+                    ents = entities_for(clean_media_text(t["text"], []), c)
+                    if any(mn["id"] == me_id for mn in ents["user_mentions"]):
+                        add("mention", "mention", t["created_at"], t["id"],
+                            [user(t["user_id"])], [me], [tweet_obj(c, t, me_id)])
+            for (fid,) in c.execute(
+                    "SELECT follower_id FROM follows WHERE followee_id=?",
+                    (me_id,)).fetchall():
+                if fid != me_id:
+                    add("follow", "follow", int(time.time()), fid,
+                        [user(fid)], [me], [])
+        else:  # by_friends: followed users' actions
+            for t in c.execute(
+                    "SELECT * FROM tweets WHERE retweet_of=0 ORDER BY id DESC"
+                    " LIMIT 300").fetchall():
+                if t["user_id"] not in followed or not can_view_tweet(c, me_id, t):
+                    continue
+                add("tweet", "tweet", t["created_at"], t["id"],
+                    [user(t["user_id"])], [], [tweet_obj(c, t, me_id)])
+            for f in c.execute(
+                    "SELECT user_id,tweet_id,COALESCE(created_at,0) FROM favorites"
+                    " ORDER BY created_at DESC LIMIT 100").fetchall():
+                if f[0] in followed:
+                    t = c.execute("SELECT * FROM tweets WHERE id=?",
+                                  (f[1],)).fetchone()
+                    if t and can_view_tweet(c, me_id, t):
+                        add("favorite", "favorite", f[2] or t["created_at"],
+                            t["id"], [user(f[0])], [user(t["user_id"])],
+                            [tweet_obj(c, t, me_id)])
+        # filters: following / verified / mention-only basics
+        filt = str(p.get("filters") or p.get("filter") or "").lower()
+        if "mention" in filt:
+            items = [i for i in items if i["action"] in ("mention", "reply")]
+        if "verified" in filt:
+            items = [i for i in items
+                     if i["sources"] and i["sources"][0].get("verified")]
+        items.sort(key=lambda i: -i["max_position"])
+        count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
+        return items[:count]
+    def activity_route(self, c, p, me, me_id, norm):
+        if not me:
+            return self.error(401, vm("auth"), 89)
+        kind = "about_me" if norm.endswith("about_me") else "by_friends"
+        items = self.activity_items(c, me, me_id, kind, p)
+        if kind == "about_me" and items:
+            c.execute("INSERT OR REPLACE INTO activity_read(user_id,pos,ts)"
+                      " VALUES(?,?,?)",
+                      (me_id, items[0]["max_position"], int(time.time())))
+        return self.send_json(items)
+    def do_block(self, c, me_id, target_id):
+        """Block severs follows + pending requests both ways."""
+        c.execute("INSERT OR IGNORE INTO blocks(user_id,target_id) VALUES(?,?)",
+                  (me_id, target_id))
+        c.execute("DELETE FROM follows WHERE (follower_id=? AND followee_id=?)"
+                  " OR (follower_id=? AND followee_id=?)",
+                  (me_id, target_id, target_id, me_id))
+        c.execute("DELETE FROM follow_requests WHERE (requester_id=?"
+                  " AND target_id=?) OR (requester_id=? AND target_id=?)",
+                  (me_id, target_id, target_id, me_id))
+    def dm_conv_of(self, d):
+        cid = _col(d, "conversation_id", "") or ""
+        if cid:
+            return cid
+        return "%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"])))
+    def dm_participant_ids(self, c, conv_id):
+        rows = c.execute("SELECT user_id FROM dm_participants WHERE conv_id=?",
+                         (conv_id,)).fetchall()
+        if rows:
+            return [r[0] for r in rows]
+        ids = [safe_int(x) for x in re.findall(r"\d+", conv_id or "")]
+        return ids[:2] if len(ids) >= 2 else []
+    def dm_conversation_obj(self, c, conv_id, me_id, rows):
+        part_ids = self.dm_participant_ids(c, conv_id)
+        meta = c.execute("SELECT * FROM dm_conversations WHERE id=?",
+                         (conv_id,)).fetchone()
+        is_group = len(part_ids) > 2 or bool(meta and _col(meta, "created_by", 0)
+                                             and len(part_ids) != 2)
+        last = rows[0] if rows else None
+        prow = c.execute("SELECT * FROM dm_participants WHERE conv_id=?"
+                         " AND user_id=?", (conv_id, me_id)).fetchone() if me_id else None
+        return {
+            "conversation_id": conv_id,
+            "type": "GROUP_DM" if is_group else "ONE_TO_ONE",
+            "sort_timestamp": str((last["created_at"] * 1000) if last
+                                  else int(_col(meta, "sort_ts", 0) or 0) * 1000),
+            "sort_event_id": str(last["id"]) if last else "0",
+            "min_entry_id": str(rows[-1]["id"]) if rows else "0",
+            "min_event_id": str(rows[-1]["id"]) if rows else "0",
+            "last_readable_event_id": str(last["id"]) if last else "0",
+            "created_by_user_id": str(_col(meta, "created_by", 0) or
+                                      (part_ids[0] if part_ids else 0)),
+            "notifications_disabled": bool(_col(prow, "notifications_disabled", 0)),
+            "read_only": False,
+            "last_read_event_id": str(_col(prow, "last_read_event_id", 0) or 0),
+            "name": _col(meta, "name", "") or "",
+            "title": _col(meta, "name", "") or "",
+            "participants": [{"user_id": str(uid)} for uid in part_ids],
+            "avatar_image_https": None,
+        }
+    def dm_entry(self, c, d, me_id=None):
+        conv = self.dm_conv_of(d)
+        _ids = [x for x in (_col(d, "media_ids", "") or "").split(",") if x.strip()]
+        _clean = clean_media_text(d["text"], _ids)
+        _ents = entities_for(_clean, c)
+        _attachment = None
+        if _ids:
+            _ent = media_entity(c, _ids[0], _clean,
+                                "https://pic.local/%s" % _ids[0],
+                                _utf16_len(_clean))
+            _ents["media"] = [_ent]
+            _key = "video" if _ent.get("type") == "video" else "photo"
+            _attachment = {_key: _ent}
+        _tweet_id = _col(d, "attachment_tweet_id", 0) or 0
+        if _tweet_id:
+            _t = c.execute("SELECT * FROM tweets WHERE id=?",
+                           (_tweet_id,)).fetchone()
+            if _t and can_view_tweet(c, me_id, _t):
+                _attachment = {"tweet": tweet_obj(c, _t, me_id)}
+        _md = {"id": str(d["id"]), "time": str(d["created_at"] * 1000),
+               "sender_id": str(d["sender_id"]),
+               "recipient_id": str(d["recipient_id"]),
+               "text": _clean, "entities": _ents}
+        if _attachment:
+            _md["attachment"] = _attachment
         return {"message": {
             "id": str(d["id"]), "conversation_id": conv,
-            "request_id": str(d["id"]), "affects_sort": True,
-            "message_data": {"id": str(d["id"]), "time": str(d["created_at"] * 1000),
-                             "sender_id": str(d["sender_id"]),
-                             "recipient_id": str(d["recipient_id"]),
-                             "text": _dm_text, "entities": entities_for(_dm_clean, c),
-                             "media": [media_entity(c, x, _dm_text, _dm_token, _dm_start) for x in _dm_ids]}}}
-
-    def dm_payload(self, c, me_id, rows):
-        users, convs = {}, {}
+            "request_id": str(_col(d, "request_id", "") or d["id"]),
+            "affects_sort": True, "message_data": _md}}
+    def dm_visible_rows(self, c, me_id, conv_id=None, p=None):
+        p = p or {}
+        count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
+        max_id = safe_int(p.get("max_id") or p.get("cursor"))
+        hidden_convs = {r[0] for r in c.execute(
+            "SELECT conv_id FROM dm_hidden WHERE user_id=?", (me_id,))}
+        hidden_msgs = {r[0] for r in c.execute(
+            "SELECT dm_id FROM dm_hidden_msgs WHERE user_id=?", (me_id,))}
+        rows = c.execute(
+            "SELECT d.* FROM dms d JOIN users su ON su.id=d.sender_id"
+            " AND COALESCE(su.banned,0)=0 ORDER BY d.id DESC LIMIT 1000").fetchall()
+        out = []
         for d in rows:
-            for uid in (d["sender_id"], d["recipient_id"]):
-                u = c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-                if u:
-                    users[str(uid)] = user_obj(c, u, me_id)
-            conv = "%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"])))
-            convs[conv] = {"conversation_id": conv, "type": "ONE_TO_ONE",
-                           "sort_event_id": str(d["id"]),
-                           "participants": [{"user_id": str(d["sender_id"])},
-                                            {"user_id": str(d["recipient_id"])}]}
-        entries = [self.dm_entry(c, d) for d in rows]
-        timeline = {"status": "HAS_MORE",
-                    "min_entry_id": str(rows[-1]["id"]) if rows else "0",
-                    "max_entry_id": str(rows[0]["id"]) if rows else "0",
-                    "cursor": str(rows[-1]["id"]) if rows else "0"}
-        return {"inbox_timeline": timeline, "conversation_timeline": timeline,
-                "inbox_timelines": {"trusted": timeline, "untrusted": timeline},
-                "entries": entries, "users": users, "conversations": convs}
-
+            cid = self.dm_conv_of(d)
+            if conv_id and cid != conv_id:
+                continue
+            if d["id"] in hidden_msgs:
+                continue
+            if not conv_id and cid in hidden_convs:
+                continue
+            parts = self.dm_participant_ids(c, cid)
+            if me_id not in parts and d["sender_id"] != me_id \
+                    and d["recipient_id"] != me_id:
+                continue
+            if max_id and d["id"] >= max_id:
+                continue
+            out.append(d)
+        has_more = len(out) > count
+        return out[:count], has_more
+    def dm_payload(self, c, me_id, rows, has_more=False, envelope=None):
+        users, conv_rows = {}, {}
+        for d in rows:
+            cid = self.dm_conv_of(d)
+            conv_rows.setdefault(cid, []).append(d)
+            for uid in self.dm_participant_ids(c, cid) + [d["sender_id"],
+                                                           d["recipient_id"]]:
+                if uid and str(uid) not in users:
+                    u = c.execute("SELECT * FROM users WHERE id=?",
+                                  (uid,)).fetchone()
+                    if u:
+                        users[str(uid)] = user_obj(c, u, me_id)
+        convs = {cid: self.dm_conversation_obj(c, cid, me_id, rs)
+                 for cid, rs in conv_rows.items()}
+        entries = [self.dm_entry(c, d, me_id) for d in rows]
+        _last_seen = 0
+        if me_id:
+            _u = c.execute("SELECT dm_last_seen FROM users WHERE id=?",
+                           (me_id,)).fetchone()
+            _last_seen = (_u[0] if _u else 0) or 0
+        inner = {"entries": entries, "users": users, "conversations": convs,
+                 "status": "HAS_MORE" if has_more else "AT_END",
+                 "min_entry_id": str(rows[-1]["id"]) if rows else "0",
+                 "max_entry_id": str(rows[0]["id"]) if rows else "0",
+                 "cursor": str(rows[-1]["id"]) if rows and has_more else "",
+                 "last_seen_event_id": str(_last_seen)}
+        if envelope == "user_inbox":
+            out = {"user_inbox": inner}
+        elif envelope == "conversation":
+            out = {"conversation": inner}
+        else:
+            out = {}
+        # legacy flat keys kept alongside (older parser paths)
+        timeline = {"status": inner["status"],
+                    "min_entry_id": inner["min_entry_id"],
+                    "max_entry_id": inner["max_entry_id"],
+                    "cursor": inner["cursor"]}
+        out.update({"inbox_timeline": timeline,
+                    "conversation_timeline": timeline,
+                    "inbox_timelines": {"trusted": timeline,
+                                        "untrusted": timeline},
+                    "entries": entries, "users": users,
+                    "conversations": convs})
+        return out
     def list_obj(self, c, lst, me_id=None):
         owner = c.execute("SELECT * FROM users WHERE id=?", (lst["owner_id"],)).fetchone()
         members = c.execute("SELECT COUNT(*) FROM list_members WHERE list_id=?",
@@ -1714,10 +2422,13 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT 1 FROM list_subscribers WHERE list_id=? AND user_id=?",
             (lst["id"], me_id)).fetchone())
         return {"id": lst["id"], "id_str": str(lst["id"]), "name": lst["name"],
-                "uri": "/%s/lists/%s" % (owner["screen_name"] if owner else "local", lst["name"]),
+                "uri": "/%s/lists/%s" % (owner["screen_name"] if owner else "local",
+                                         _col(lst, "slug", "") or slugify(lst["name"])),
                 "subscriber_count": subscribers, "member_count": members, "mode": lst["mode"],
-                "description": lst["description"] or "", "slug": lst["name"],
-                "full_name": "@%s/%s" % (owner["screen_name"] if owner else "local", lst["name"]),
+                "description": lst["description"] or "",
+                "slug": _col(lst, "slug", "") or slugify(lst["name"]),
+                "full_name": "@%s/%s" % (owner["screen_name"] if owner else "local",
+                                         _col(lst, "slug", "") or slugify(lst["name"])),
                 "created_at": tw_date(lst["created_at"]), "following": subscribed,
                 "user": user_obj(c, owner, me_id) if owner else {}}
 
@@ -1945,6 +2656,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif action == "unverify" and u:
                     c.execute("UPDATE users SET verified=0 WHERE id=?", (uid,))
                     done = "Verification removed for @%s." % u["screen_name"]
+                elif action == "ban" and u and safe_int(p.get("duration_hours")) < 0:
+                    done = "Ban duration cannot be negative."
                 elif action == "ban" and u:
                     hours = safe_int(p.get("duration_hours"))
                     until = int(time.time()) + hours * 3600 if hours > 0 else 0
@@ -1962,6 +2675,9 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("UPDATE users SET banned=0, ban_until=0, ban_reason=''"
                               " WHERE id=?", (uid,))
                     done = "Ban lifted for @%s manually." % u["screen_name"]
+                elif action == "restrict" and u and (p.get("scope") or "posting") \
+                        not in ("posting", "media", "both"):
+                    done = "Invalid restriction scope."
                 elif action == "restrict" and u:
                     hours = max(1, safe_int(p.get("duration_hours"), 24))
                     until = int(time.time()) + hours * 3600
@@ -2032,8 +2748,12 @@ class Handler(BaseHTTPRequestHandler):
                                              (tid,)).fetchone()[0]
                         real_rt = c.execute("SELECT COUNT(*) FROM tweets WHERE retweet_of=?",
                                             (tid,)).fetchone()[0]
-                        fav_t = max(0, min(safe_int(p.get("fav_target")), 999999999))
-                        rt_t = max(0, min(safe_int(p.get("rt_target")), 999999999))
+                        fav_t = (max(0, min(safe_int(p.get("fav_target")), 999999999))
+                                 if (p.get("fav_target") or "").strip() != ""
+                                 else real_fav + (_col(t, "admin_fav_base", 0) or 0))
+                        rt_t = (max(0, min(safe_int(p.get("rt_target")), 999999999))
+                                if (p.get("rt_target") or "").strip() != ""
+                                else real_rt + (_col(t, "admin_rt_base", 0) or 0))
                         c.execute("UPDATE tweets SET admin_fav_base=?, admin_rt_base=?"
                                   " WHERE id=?", (fav_t - real_fav, rt_t - real_rt, tid))
                         uid = t["user_id"]
@@ -2073,6 +2793,8 @@ class Handler(BaseHTTPRequestHandler):
                         done = "The account is banned; lift the ban first so a hidden tweet is not posted."
                     elif not text:
                         done = "Write the tweet text first."
+                    elif action == "post_as" and posting_gate(c, text, me=u):
+                        done = posting_gate(c, text, me=u)[1]
                     elif action == "post_as":
                         new_id = next_id(c, "tweet", 700000000000000001)
                         c.execute("INSERT INTO tweets(id,user_id,text,created_at)"
@@ -2097,8 +2819,12 @@ class Handler(BaseHTTPRequestHandler):
                                        (uid,)).fetchone()[0]
                     real_g = c.execute("SELECT COUNT(*) FROM follows WHERE follower_id=?",
                                        (uid,)).fetchone()[0]
-                    f_t = max(0, min(safe_int(p.get("followers_target")), 999999999))
-                    g_t = max(0, min(safe_int(p.get("following_target")), 999999999))
+                    f_t = (max(0, min(safe_int(p.get("followers_target")), 999999999))
+                           if (p.get("followers_target") or "").strip() != ""
+                           else real_f + (_col(u, "admin_followers_base", 0) or 0))
+                    g_t = (max(0, min(safe_int(p.get("following_target")), 999999999))
+                           if (p.get("following_target") or "").strip() != ""
+                           else real_g + (_col(u, "admin_following_base", 0) or 0))
                     c.execute("UPDATE users SET admin_followers_base=?,"
                               " admin_following_base=? WHERE id=?",
                               (f_t - real_f, g_t - real_g, uid))
@@ -2117,7 +2843,10 @@ class Handler(BaseHTTPRequestHandler):
                     elif em and c.execute("SELECT 1 FROM users WHERE email=? COLLATE NOCASE"
                                           " AND email<>'' AND id<>?", (em, uid)).fetchone():
                         done = "The email is already used by another account."
+                    elif sn.lower() in RESERVED_USERNAMES and sn.lower() != u["screen_name"].lower():
+                        done = "That username is reserved."
                     else:
+                        record_username_change(c, uid, u["screen_name"], sn)
                         c.execute("UPDATE users SET screen_name=?, email=? WHERE id=?",
                                   (sn, em, uid))
                         done = ("Account identity updated to @%s. The current session remains, "
@@ -2153,8 +2882,8 @@ class Handler(BaseHTTPRequestHandler):
                     write_backup_file()
             else:
                 schedule_backup()
-            back = p.get("back") or ""
-            if not back.startswith("/admin"):
+            back = re.sub(r"[\r\n\x00-\x1f\x7f]", "", p.get("back") or "")
+            if not re.match(r"^/admin(?:/[A-Za-z0-9_/-]*)?$", back):
                 back = "/admin/user/%d" % uid if (uid and action in
                         ("edit", "reset_password", "delete_tweet", "set_counts",
                          "edit_tweet", "pin_tweet", "unpin_tweet", "post_as",
@@ -2283,9 +3012,10 @@ class Handler(BaseHTTPRequestHandler):
                 if q:
                     tweets = c.execute(
                         "SELECT t.* FROM tweets t JOIN users u ON u.id=t.user_id"
-                        " WHERE t.text LIKE ? OR u.screen_name LIKE ?"
+                        " WHERE t.text LIKE ? ESCAPE '\\'"
+                        " OR u.screen_name LIKE ? ESCAPE '\\'"
                         " ORDER BY t.id DESC LIMIT 100",
-                        ("%" + q + "%", "%" + q.lstrip("@") + "%")).fetchall()
+                        (like_contains(q), like_contains(q.lstrip("@")))).fetchall()
                 else:
                     tweets = c.execute("SELECT * FROM tweets ORDER BY id DESC"
                                        " LIMIT 100").fetchall()
@@ -2548,7 +3278,10 @@ class Handler(BaseHTTPRequestHandler):
             "<div class=card><h1>Page not found</h1><p><a href=/admin>Admin panel</a></p></div>"), 404)
 
     def client_ip(self):
-        if HOSTED:
+        # v24: trust X-Forwarded-For only when the operator says a known
+        # proxy is in front (TW_TRUST_PROXY); otherwise rate limits use
+        # the real peer IP and cannot be spoofed per-request.
+        if os.environ.get("TW_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on"):
             xff = self.headers.get("X-Forwarded-For") or ""
             if xff:
                 return xff.split(",")[0].strip()
@@ -2590,7 +3323,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_public_media(self, path):
         # Served without the global route lock: one slow public video
         # download must not block login, timeline, or uploads.
-        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini))?(?:/.*)?$", path)
+        m = re.match(r"^/img/(avatar|banner|background)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small|x96|mobile|web|ipad|retina|300x100|600x200|1500x500))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini|mobile|web|ipad|retina|300x100|600x200|1500x500))?(?:/.*)?$", path)
         if m:
             uid = int(m.group(2)); saved = os.path.join(DATA_DIR, "%s_%d.img" % (m.group(1), uid))
             with db() as _c:
@@ -2600,12 +3333,16 @@ class Handler(BaseHTTPRequestHandler):
                 with open(saved, "rb") as f:
                     head = f.read(262144)
                 return self.send_file(saved, sniff_media(head)[1], {"Cache-Control": "no-cache"})
-            return self.send_bytes(make_png(uid, 600, 200) if m.group(1) == "banner" else make_png(uid), "image/png")
-        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb)?$", path)
+            return self.send_bytes(make_png(uid, 600, 200) if m.group(1) in ("banner", "background") else make_png(uid), "image/png")
+        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb(?::(?:thumb|small|medium|large|orig))?)?$", path)
         if m:
             mid = m.group(1)
             if m.group(3):
-                return self.send_bytes(make_png(safe_int(mid), 600, 340), "image/png", {"Cache-Control": "public, max-age=86400"})
+                _sz = {"thumb": (150, 150), "small": (340, 191), "medium": (600, 340),
+                       "large": (1024, 576), "orig": (1024, 576)}
+                _key = m.group(3).rsplit(":", 1)[-1] if ":" in m.group(3) else "medium"
+                _w, _h = _sz.get(_key, (600, 340))
+                return self.send_bytes(make_png(safe_int(mid), _w, _h), "image/png", {"Cache-Control": "public, max-age=86400"})
             fp = media_file_path(mid)
             if os.path.exists(fp) and os.path.getsize(fp) > 0:
                 with open(fp, "rb") as f:
@@ -2738,7 +3475,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/health"):
             return self.send_bytes(
                 ("<html dir=ltr lang=en><meta charset=utf-8>"
-                 "<h2>Local Twitter server " + SERVER_VERSION + " Running ✅</h2>"
+                 "<h2>TwitterLocal " + SERVER_VERSION + " Running</h2>"
                  "<p>Open the modified Twitter app and log in with any username and a local password "
                  "(Do not use your real account password).</p>"
                  "<p><a href=/admin>🛠 Admin panel (verification/banning/backup)</a></p></html>").encode("utf-8"),
@@ -2773,7 +3510,7 @@ class Handler(BaseHTTPRequestHandler):
                  "<h2>%s</h2><p>%s</p><p><a href=/admin>Admin panel</a></p></html>"
                  % (html.escape(title), html.escape(title), html.escape(body))).encode("utf-8"),
                 "text/html; charset=utf-8")
-        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini))?(?:/.*)?$", path)
+        m = re.match(r"^/img/(avatar|banner|background)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small|x96|mobile|web|ipad|retina|300x100|600x200|1500x500))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini|mobile|web|ipad|retina|300x100|600x200|1500x500))?(?:/.*)?$", path)
         if m:
             uid = int(m.group(2))
             if not c.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
@@ -2784,10 +3521,10 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self.send_bytes(data, sniff_media(data)[1],
                                        {"Cache-Control": "no-cache"})
-            if m.group(1) == "banner":
+            if m.group(1) in ("banner", "background"):
                 return self.send_bytes(make_png(uid, 600, 200), "image/png")
             return self.send_bytes(make_png(uid), "image/png")
-        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb)?$", path)
+        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb(?::(?:thumb|small|medium|large|orig))?)?$", path)
         if m:
             mid = m.group(1)
             if m.group(3):
@@ -2838,7 +3575,8 @@ class Handler(BaseHTTPRequestHandler):
                                   "your username or email and password; if you "
                                   "forgot it, reset it from the admin panel: "
                                   "http://127.0.0.1:8765/admin", 32)
-            u, err = self.authenticate(c, ident, password)
+            u, err = self.authenticate(c, ident, password,
+                                       allow_create=(norm != "/oauth/request_token"))
             if err:
                 return self.error(err[0], err[1], err[2])
             return self.send_json(self.login_response(c, u))
@@ -2854,6 +3592,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- Signup (creating an account) ----
         if norm in ("/i/users/email_available", "/users/email_available"):
+            if not registration_open(c) or cfg_bool(c, "maintenance_mode", False):
+                return self.send_json({"valid": False, "msg": vm("closed")})
             email = (p.get("email") or "").strip()
             if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
                 return self.send_json({"valid": False, "msg": "Please enter a valid email address."})
@@ -2864,7 +3604,11 @@ class Handler(BaseHTTPRequestHandler):
                                        "msg": "This email is already registered on this local server. Try logging in."})
             return self.send_json({"valid": True, "msg": ""})
         if norm in ("/i/users/username_available", "/users/username_available"):
+            if not registration_open(c) or cfg_bool(c, "maintenance_mode", False):
+                return self.send_json({"valid": False, "msg": vm("closed")})
             username = (p.get("username") or "").strip().lstrip("@")
+            if username.lower() in RESERVED_USERNAMES:
+                return self.send_json({"valid": False, "msg": vm("reserved")})
             if not re.match(r"^[A-Za-z0-9_]{1,15}$", username):
                 return self.send_json({"valid": False,
                                        "msg": "Username may only contain letters, numbers and underscores."})
@@ -2878,8 +3622,9 @@ class Handler(BaseHTTPRequestHandler):
             out, i = [], 0
             while len(out) < 5 and i < 50:
                 cand = base if i == 0 else ("%s%d" % (base[:13], i))
-                if not c.execute("SELECT 1 FROM users WHERE screen_name=? COLLATE NOCASE",
-                                 (cand,)).fetchone():
+                if cand.lower() not in RESERVED_USERNAMES and not c.execute(
+                        "SELECT 1 FROM users WHERE screen_name=? COLLATE NOCASE",
+                        (cand,)).fetchone():
                     out.append({"suggestion": cand})
                 i += 1
             return self.send_json(out)
@@ -2916,6 +3661,8 @@ class Handler(BaseHTTPRequestHandler):
                 errors["fullname"] = "Please enter your name."
             if not re.match(r"^[A-Za-z0-9_]{1,15}$", screen):
                 errors["screen_name"] = "Username may only contain letters, numbers and underscores."
+            elif screen.lower() in RESERVED_USERNAMES:
+                errors["screen_name"] = vm("reserved")
             elif c.execute("SELECT 1 FROM users WHERE screen_name=? COLLATE NOCASE",
                            (screen,)).fetchone():
                 errors["screen_name"] = "This username is already taken on this local server."
@@ -2930,15 +3677,26 @@ class Handler(BaseHTTPRequestHandler):
                 # format 403 that the client displays under each field
                 return self.send_json(errors, 403)
             u = self.create_local_user(c, screen, name, password, email=email, phone=phone)
+            for _param, _colname in (("discoverable_by_email", "discoverable_by_email"),
+                                     ("discoverable_by_mobile_phone", "discoverable_by_mobile_phone")):
+                if _param in p:
+                    c.execute("UPDATE users SET %s=? WHERE id=?" % _colname,
+                              (1 if str(p[_param]).lower() in ("true", "1", "yes") else 0, u["id"]))
+            if p.get("lang") or p.get("language"):
+                c.execute("UPDATE users SET language=? WHERE id=?",
+                          ((p.get("lang") or p.get("language"))[:10], u["id"]))
+            if p.get("time_zone"):
+                c.execute("UPDATE users SET time_zone_name=? WHERE id=?",
+                          (str(p["time_zone"])[:60], u["id"]))
+            u = c.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
             token, secret = self.issue_session(c, u)
             return self.send_json(user_obj(c, u, u["id"]), headers={
                 "x-twitter-new-account-oauth-access-token": token,
                 "x-twitter-new-account-oauth-secret": secret})
         if norm in ("/account/logout", "/oauth/invalidate_token"):
-            auth = self.headers.get("Authorization") or ""
-            m = re.search(r'oauth_token="([^"]+)"', auth)
-            if m:
-                c.execute("DELETE FROM sessions WHERE token=?", (m.group(1),))
+            _tok = self.oauth_token(p)
+            if _tok:
+                c.execute("DELETE FROM sessions WHERE token=?", (_tok,))
             return self.send_json({})
 
         # ---- Measurement/logging: an empty successful response so it does not connect externally or hang ----
@@ -2960,14 +3718,48 @@ class Handler(BaseHTTPRequestHandler):
                 # the username itself (screen_name) and security. v7 used to ignore them.
                 def _b(v):
                     return 1 if str(v).lower() in ("true", "1", "yes") else 0
+                # v24: EditAccount sends email + current/new password here.
+                if p.get("new_password") or p.get("password_confirmation"):
+                    _cur = p.get("current_password") or ""
+                    if not me["pw_hash"] or not check_pw(_cur, me["pw_hash"]):
+                        return self.error(403, vm("pw_current"), 32)
+                    _new = p.get("new_password") or ""
+                    if p.get("password_confirmation") and p["password_confirmation"] != _new:
+                        return self.error(403, vm("pw_current"), 32)
+                    if len(_new) < 6:
+                        return self.error(403, vm("pw_short"), 32)
+                    c.execute("UPDATE users SET pw_hash=? WHERE id=?",
+                              (hash_pw(_new), me_id))
+                    c.execute("DELETE FROM sessions WHERE user_id=? AND token<>?",
+                              (me_id, _oauth_token or ""))
+                if "email" in p:
+                    _em = (p.get("email") or "").strip()
+                    if _em != (me["email"] or ""):
+                        _cur = p.get("current_password") or ""
+                        if not me["pw_hash"] or not check_pw(_cur, me["pw_hash"]):
+                            return self.error(403, vm("pw_current"), 32)
+                        if _em and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", _em):
+                            return self.error(403, vm("email_bad"), 195)
+                        if _em and c.execute(
+                                "SELECT 1 FROM users WHERE email=? COLLATE NOCASE"
+                                " AND email<>'' AND id<>?", (_em, me_id)).fetchone():
+                            return self.error(403, vm("email_bad"), 195)
+                        c.execute("UPDATE users SET email=? WHERE id=?", (_em[:100], me_id))
                 new_sn = (p.get("screen_name") or "").strip().lstrip("@")
+                if new_sn and new_sn != me["screen_name"]                         and new_sn.lower() == me["screen_name"].lower():
+                    c.execute("UPDATE users SET screen_name=? WHERE id=?",
+                              (new_sn, me_id))  # case-only change applies
+                if new_sn and new_sn.lower() in RESERVED_USERNAMES                         and new_sn.lower() != me["screen_name"].lower():
+                    return self.error(403, vm("reserved"), 195)
                 if new_sn and new_sn.lower() != me["screen_name"].lower():
                     if not re.match(r"^[A-Za-z0-9_]{1,15}$", new_sn):
                         return self.error(403, "Username may only contain letters, numbers and underscores.", 195)
                     if c.execute("SELECT 1 FROM users WHERE screen_name=? COLLATE NOCASE AND id<>?",
                                  (new_sn, me_id)).fetchone():
                         return self.error(403, "This username is already taken on this local server.", 195)
+                    record_username_change(c, me_id, me["screen_name"], new_sn)
                     c.execute("UPDATE users SET screen_name=? WHERE id=?", (new_sn, me_id))
+                _was_protected = bool(_col(me, "protected", 0))
                 for param, col in (("geo_enabled", "geo_enabled"), ("protected", "protected"),
                                    ("discoverable_by_email", "discoverable_by_email"),
                                    ("discoverable_by_mobile_phone", "discoverable_by_mobile_phone"),
@@ -2985,9 +3777,26 @@ class Handler(BaseHTTPRequestHandler):
                     if param in p:
                         c.execute("UPDATE users SET %s=? WHERE id=?" % col,
                                   (str(p[param])[:30], me_id))
-                if p.get("trend_location_woeid"):
+                _woeid = safe_int(p.get("trend_location_woeid"))
+                if _woeid > 0:
                     c.execute("UPDATE users SET trend_location_woeid=? WHERE id=?",
-                              (safe_int(p["trend_location_woeid"], 1) or 1, me_id))
+                              (_woeid, me_id))
+                    # aaw sends personalized_trends explicitly; a bare woeid
+                    # without it means personalized trends were turned off.
+                    if "personalized_trends" not in p:
+                        c.execute("UPDATE users SET personalized_trends=0 WHERE id=?",
+                                  (me_id,))
+                if p.get("time_zone"):
+                    c.execute("UPDATE users SET time_zone_name=? WHERE id=?",
+                              (str(p["time_zone"])[:60], me_id))
+                _now_me = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
+                if _was_protected and not _col(_now_me, "protected", 0):
+                    for (_req,) in c.execute(
+                            "SELECT requester_id FROM follow_requests WHERE target_id=?",
+                            (me_id,)).fetchall():
+                        c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id)"
+                                  " VALUES(?,?)", (_req, me_id))
+                    c.execute("DELETE FROM follow_requests WHERE target_id=?", (me_id,))
                 if p.get("lang") or p.get("language"):
                     c.execute("UPDATE users SET language=? WHERE id=?",
                               ((p.get("lang") or p.get("language"))[:10], me_id))
@@ -2995,7 +3804,9 @@ class Handler(BaseHTTPRequestHandler):
             def _u(col, default=0):
                 return me[col] if col in me.keys() and me[col] is not None else default
             return self.send_json({
-                "screen_name": me["screen_name"], "language": _u("language", "ar") or "ar",
+                "screen_name": me["screen_name"],
+                "language": _u("language", DEFAULT_LANG) or DEFAULT_LANG,
+                "email": me["email"] or "",
                 "protected": bool(_u("protected")), "geo_enabled": bool(_u("geo_enabled")),
                 "discoverable_by_email": bool(_u("discoverable_by_email")),
                 "discoverable_by_mobile_phone": bool(_u("discoverable_by_mobile_phone")),
@@ -3005,7 +3816,9 @@ class Handler(BaseHTTPRequestHandler):
                 "sleep_time": {"enabled": bool(_u("sleep_time_enabled")),
                                "start_time": _u("start_sleep_time", "") or None,
                                "end_time": _u("end_sleep_time", "") or None},
-                "time_zone": {"name": "Riyadh", "tzinfo_name": "Asia/Riyadh", "utc_offset": 10800},
+                "time_zone": {"name": _u("time_zone_name", "") or "Riyadh",
+                              "tzinfo_name": _u("time_zone_name", "") or "Asia/Riyadh",
+                              "utc_offset": 10800},
                 "allow_media_tagging": _u("allow_media_tagging", "all") or "all",
                 "allow_dms_from": _u("allow_dms_from", "following") or "following",
                 "trend_location": [{"name": "Worldwide",
@@ -3024,21 +3837,22 @@ class Handler(BaseHTTPRequestHandler):
             if len(new) < 6:
                 return self.error(403, "Password must be at least 6 characters", 32)
             c.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(new), me_id))
+            c.execute("DELETE FROM sessions WHERE user_id=? AND token<>?",
+                      (me_id, _oauth_token or ""))
             return self.send_json(user_obj(c, me, me_id))
         if norm == "/account/update_email":
             if not me:
                 return self.error(401, "Could not authenticate you", 89)
             email = (p.get("email") or "").strip()
-            if p.get("password") and me["pw_hash"] and not check_pw(p["password"], me["pw_hash"]):
+            if not me["pw_hash"] or not check_pw(p.get("password") or p.get("current_password") or "", me["pw_hash"]):
                 return self.error(403, "Current password is incorrect", 32)
             if email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
                 return self.error(403, "Please enter a valid email address.", 195)
             if email and c.execute("SELECT 1 FROM users WHERE email=? COLLATE NOCASE AND id<>? AND email<>''",
                                    (email, me_id)).fetchone():
                 return self.error(403, "This email is already registered on this local server.", 195)
-            if email:
-                c.execute("UPDATE users SET email=? WHERE id=?", (email[:100], me_id))
-                me = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
+            c.execute("UPDATE users SET email=? WHERE id=?", (email[:100], me_id))
+            me = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
             return self.send_json(user_obj(c, me, me_id))
         if norm in ("/account/pin_tweet", "/account/unpin_tweet"):
             if not me:
@@ -3047,16 +3861,31 @@ class Handler(BaseHTTPRequestHandler):
             t = c.execute("SELECT * FROM tweets WHERE id=? AND user_id=?",
                           (tid, me_id)).fetchone() if tid else None
             if norm.endswith("unpin_tweet"):
+                if not t or _col(me, "pinned_tweet_id", 0) != tid:
+                    return self.error(403, vm("unpin_wrong"), 195)
                 c.execute("UPDATE users SET pinned_tweet_id=0 WHERE id=?", (me_id,))
             elif t:
                 c.execute("UPDATE users SET pinned_tweet_id=? WHERE id=?", (tid, me_id))
             else:
                 return self.error(404, "No status found with that ID", 144)
-            return self.send_json(tweet_obj(c, t, me_id) if t else user_obj(c, me, me_id))
-        if norm in ("/account/update_profile_image", "/account/update_profile_banner"):
+            return self.send_json(tweet_obj(c, t, me_id))
+        if norm == "/account/remove_profile_banner":
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            try:
+                os.remove(os.path.join(DATA_DIR, "banner_%d.img" % me_id))
+            except Exception:
+                pass
+            c.execute("UPDATE users SET banner_removed=1, banner_ver=banner_ver+1"
+                      " WHERE id=?", (me_id,))
+            u = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
+            return self.send_json(user_obj(c, u, me_id))
+        if norm in ("/account/update_profile_image", "/account/update_profile_banner",
+                    "/account/update_profile_background_image"):
             if not me:
                 return self.error(401, "Could not authenticate you", 89)
-            kind = "banner" if "banner" in norm else "avatar"
+            kind = ("background" if "background" in norm
+                    else "banner" if "banner" in norm else "avatar")
             # The client (LegacyMediaUploader) sends a file part multipart named
             # image for the photo and banner for the cover; and it may also arrive base64 in the same field.
             data = self._multipart_file(kind if kind == "banner" else "image") \
@@ -3071,41 +3900,73 @@ class Handler(BaseHTTPRequestHandler):
                         data = b""
             if not data:
                 return self.error(403, "No image data received", 195)
-            _typ, _ctype, _ext, _w, _h, _dur = sniff_media(data)
-            if _typ not in ("photo", "animated_gif") or _ctype not in ("image/jpeg", "image/png", "image/webp", "image/gif", "image/heic"):
-                return self.error(403, "Unsupported image data", 195)
+            _ok, _why = validate_image_bytes(data, profile=True)
+            if not _ok:
+                return self.error(403, vm("image_format" if _why == "format"
+                                          else "image_dims" if _why == "dimensions"
+                                          else "image_truncated"), 195)
             with open(os.path.join(DATA_DIR, "%s_%d.img" % (kind, me_id)), "wb") as f:
                 f.write(data)
             # Bumping the version number breaks the client cache: the image URL changes, so it appears immediately
-            c.execute("UPDATE users SET %s_ver=%s_ver+1 WHERE id=?" % (kind, kind), (me_id,))
+            if kind == "background":
+                c.execute("UPDATE users SET bg_ver=bg_ver+1, bg_use=1 WHERE id=?",
+                          (me_id,))
+            elif kind == "banner":
+                c.execute("UPDATE users SET banner_ver=banner_ver+1, banner_removed=0"
+                          " WHERE id=?", (me_id,))
+            else:
+                c.execute("UPDATE users SET avatar_ver=avatar_ver+1 WHERE id=?", (me_id,))
             u = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
             return self.send_json(user_obj(c, u, me_id))
         if norm == "/account/update_profile":
             if not me:
-                return self.error(401, "Could not authenticate you", 89)
-            # This client's parameters: name, url, location(+location_place_id),
-            # description, birthdate_* — We save everything that arrives, and clearing is allowed.
-            if "name" in p and p["name"].strip():
-                c.execute("UPDATE users SET name=? WHERE id=?", (p["name"].strip()[:50], me_id))
+                return self.error(401, vm("auth"), 89)
+            if "name" in p:
+                _name = strip_controls(p["name"]).strip()
+                if not _name:
+                    return self.error(403, vm("name_empty"), 195)
+                c.execute("UPDATE users SET name=? WHERE id=?",
+                          (utf16_truncate(_name, 50), me_id))
             if "description" in p:
                 c.execute("UPDATE users SET description=? WHERE id=?",
-                          (p["description"][:160], me_id))
+                          (utf16_truncate(strip_controls(p["description"], True), 160), me_id))
             if "location" in p:
                 c.execute("UPDATE users SET location=? WHERE id=?",
-                          (p["location"][:30], me_id))
+                          (utf16_truncate(strip_controls(p["location"]).strip(), 30), me_id))
+            if p.get("location_place_id") is not None:
+                c.execute("UPDATE users SET location_place_id=? WHERE id=?",
+                          (str(p["location_place_id"])[:60], me_id))
+            if p.get("profile_location") is not None:
+                c.execute("UPDATE users SET profile_location=? WHERE id=?",
+                          (utf16_truncate(strip_controls(str(p["profile_location"])).strip(), 100), me_id))
             birth = p.get("birthdate") or p.get("birth_date") or ""
             if not birth and p.get("birthdate_year"):
                 birth = "%s-%s-%s" % (p.get("birthdate_year"), p.get("birthdate_month", ""),
                                        p.get("birthdate_day", ""))
             if birth:
                 c.execute("UPDATE users SET birthdate=? WHERE id=?", (str(birth)[:20], me_id))
+            for _bp, _bc in (("birthdate_visibility", "birthdate_visibility"),
+                             ("birthdate_year_visibility", "birthdate_year_visibility")):
+                if p.get(_bp):
+                    c.execute("UPDATE users SET %s=? WHERE id=?" % _bc,
+                              (str(p[_bp])[:30], me_id))
             if "url" in p:
-                c.execute("UPDATE users SET url=? WHERE id=?", (p["url"].strip()[:100], me_id))
+                _url = strip_controls(p["url"]).strip()
+                if _url:
+                    if re.search(r"\s", _url) or re.match(
+                            r"(?i)^(javascript|data|vbscript|file):", _url):
+                        return self.error(403, vm("url_bad"), 195)
+                    if not re.match(r"(?i)^https?://", _url):
+                        _url = "https://" + _url
+                    if not re.match(r"(?i)^https?://[^/\s]+\.[^/\s]+", _url):
+                        return self.error(403, vm("url_bad"), 195)
+                c.execute("UPDATE users SET url=? WHERE id=?",
+                          (utf16_truncate(_url, 100), me_id))
             u = c.execute("SELECT * FROM users WHERE id=?", (me_id,)).fetchone()
             return self.send_json(user_obj(c, u, me_id))
         if norm in ("/help/settings", "/mobile/settings/guest"):
             return self.send_json({
-                "geo_enabled": False, "language": "ar",
+                "geo_enabled": False, "language": DEFAULT_LANG,
                 "sleep_time": {"enabled": False, "start_time": None, "end_time": None},
                 "time_zone": {"name": "Riyadh", "tzinfo_name": "Asia/Riyadh", "utc_offset": 10800},
                 "trend_location": [{"name": "Worldwide", "woeid": 1}],
@@ -3205,8 +4066,11 @@ class Handler(BaseHTTPRequestHandler):
                     photos_segmented_upload_maximum_segment_size={"value": 1048576},
                     videos_segmented_upload_segment_size_wifi={"value": 1048576},
                     videos_segmented_upload_segment_size_cellular={"value": 524288},
-                    videos_segmented_upload_maximum_retry_per_request={"value": 5}),
-                "reserved_usernames": []})
+                    videos_segmented_upload_maximum_retry_per_request={"value": 5},
+                    # stock 5.75 manifest defaults are true for pinned tweets
+                    profile_pinned_tweet_render_enabled={"value": True},
+                    profile_pinned_tweet_enable_pin_unpin={"value": True}),
+                "reserved_usernames": RESERVED_USERNAMES})
         if norm == "/help/configuration":
             return self.send_json({
                 "characters_reserved_per_media": 23, "max_media_per_upload": 4,
@@ -3219,126 +4083,293 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- rich timelines (this client) ----
         if norm in ("/search/universal", "/discover/universal"):
-            # the parsers for these two routes expect modules/metadata not a rich timeline;
-            # the rich format always made search results empty.
             q = (p.get("q") or p.get("query") or "").strip()
-            tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
-                                       (like_contains(q),)) if q \
-                else self.tweets_query(c, p)
             modules = []
-            for t in tweets:
-                o = tweet_obj(c, t, me_id)
-                if (o.get("user") or {}).get("id"):
-                    modules.append({"status": {"data": o, "metadata": {}}})
-            if norm == "/discover/universal":
+            _count = max(1, min(safe_int(p.get("count"), 20) or 20, 100))
+            _cursor = safe_int(p.get("cursor") or p.get("next_cursor"))
+            _rtype = (p.get("result_type") or "").lower()
+            _want_users = _rtype in ("", "users", "user", "all", "mixed")
+            _want_tweets = _rtype in ("", "tweets", "tweet", "statuses", "all", "mixed", "recent", "popular")
+            if norm == "/discover/universal" and not q:
+                tweets = self.tweets_query(c, p, me_id=me_id, social=True)
+                for t in tweets:
+                    o = tweet_obj(c, t, me_id)
+                    if (o.get("user") or {}).get("id"):
+                        modules.append({"status": {"data": o, "metadata": {}}})
                 return self.send_json({"modules": modules, "metadata": {
                     "prev_cursor": "", "next_cursor": ""}})
+            if not q:
+                return self.send_json({"modules": [], "metadata": {
+                    "cursor": "", "next_cursor": "", "refresh_interval_in_sec": 300}})
+            if _want_users and not _cursor:
+                _ql = q.lower().lstrip("@#")
+                for u in c.execute("SELECT * FROM users WHERE COALESCE(banned,0)=0").fetchall():
+                    if _ql in u["screen_name"].lower() or _ql in (u["name"] or "").lower():
+                        modules.append({"user": {"data": user_obj(c, u, me_id),
+                                                 "metadata": {}}})
+                    if len(modules) >= 5:
+                        break
+            _next = ""
+            if _want_tweets:
+                _pp = dict(p); _pp["count"] = str(_count + 1)
+                if _cursor:
+                    _pp["max_id"] = str(_cursor)
+                _cands = self.tweets_query(c, _pp, me_id=me_id, social=True)
+                _matched = []
+                for t in _cands:
+                    _au = c.execute("SELECT screen_name FROM users WHERE id=?",
+                                    (t["user_id"],)).fetchone()
+                    if search_match(clean_media_text(t["text"], []),
+                                    _au[0] if _au else "", q):
+                        _matched.append(t)
+                if len(_matched) > _count:
+                    _next = str(_matched[_count - 1]["id"] - 1)
+                    _matched = _matched[:_count]
+                for t in _matched:
+                    o = tweet_obj(c, t, me_id)
+                    if (o.get("user") or {}).get("id"):
+                        modules.append({"status": {"data": o, "metadata": {}}})
+            if norm == "/discover/universal":
+                return self.send_json({"modules": modules, "metadata": {
+                    "prev_cursor": "", "next_cursor": _next}})
             return self.send_json({"modules": modules, "metadata": {
-                "cursor": "", "refresh_interval_in_sec": 300}})
+                "cursor": _next, "next_cursor": _next,
+                "refresh_interval_in_sec": 300}})
         if norm == "/trends/timeline":
             return self.send_json({
                 "data": [{"title": t, "query": t,
                           "metadata": {"id": "", "type": "trend"}}
                          for t, _n in local_trend_counts(c)],
                 "metadata": {"personalized": False,
-                             "location": {"name": "Worldwide", "woeid": 1}}})
+                             "location": {"name": "Worldwide",
+                                          "woeid": safe_int(p.get("woeid"), 1) or 1}}})
+        if norm in ("/activity/about_me", "/activity/by_friends"):
+            return self.activity_route(c, p, me, me_id, norm)
+        if norm == "/activity/about_me/unread":
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            _pos = c.execute("SELECT pos FROM activity_read WHERE user_id=?",
+                             (me_id,)).fetchone()
+            _pos = _pos[0] if _pos else 0
+            _unread = self.activity_items(c, me, me_id, "about_me", p)
+            _cnt = len([i for i in _unread if i["max_position"] > _pos])
+            return self.send_json({"unread_count": _cnt, "count": _cnt,
+                                   "act_read_pos": _pos})
         if norm in ("/timeline/home", "/timeline/user",
-                    "/activity/about_me", "/activity/by_friends",
                     "/beta/timelines/timeline", "/timelines/custom"):
             if norm == "/timeline/user":
-                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
-                tweets = self.tweets_query(c, p, "AND user_id=?",
-                                           (target["id"],)) if target else []
-            elif norm.startswith("/activity"):
-                tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
-                                           (like_contains("@" + me["screen_name"]),)) if me else []
+                if p.get("user_id") or p.get("screen_name") or p.get("id"):
+                    target = self.find_user(c, p)
+                    if not target or is_banned(target):
+                        return self.error(404, vm("not_found_user"), 50)
+                else:
+                    target = me
+                if not target:
+                    return self.send_json(rich_timeline(c, [], me_id))
+                if not can_view_author(c, me_id, target):
+                    return self.send_json(rich_timeline(c, [], me_id))
+                _where = "AND user_id=?"
+                if str(p.get("exclude_pinned_tweets") or "").lower() in ("true", "1"):
+                    _where += " AND id<>%d" % (_col(target, "pinned_tweet_id", 0) or 0)
+                tweets = self.tweets_query(c, p, _where, (target["id"],),
+                                           me_id=me_id, social=False)
+                tweets = [t for t in tweets if can_view_tweet(c, me_id, t)]
+            elif norm == "/timeline/home":
+                tweets = self.tweets_query(c, p, me_id=me_id, social=True,
+                                           home=bool(me_id))
             else:
-                tweets = self.tweets_query(c, p)
+                tweets = self.tweets_query(c, p, me_id=me_id, social=True)
             self._result_count = len(tweets)
             return self.send_json(rich_timeline(
                 c, tweets, me_id,
                 up_cursor=max(0, safe_int(p.get("up_cursor"))),
                 down_cursor=max(0, safe_int(p.get("down_cursor")))))
-        if norm == "/activity/about_me/unread":
-            return self.send_json({"unread_count": 0})
 
         # ---- classic timelines ----
         if norm in ("/statuses/home_timeline", "/statuses/mentions_timeline",
                     "/statuses/user_timeline", "/statuses/media_timeline",
                     "/statuses/retweets_of_me", "/favorites/list", "/lists/statuses"):
+            _inc_my_rt = str(p.get("include_my_retweet") or "").lower() in ("true", "1")
             if norm == "/statuses/mentions_timeline":
-                tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
-                                           (like_contains("@" + me["screen_name"]),)) if me else []
+                if not me:
+                    return self.error(401, vm("auth"), 89)
+                _muted = muted_ids(c, me_id)
+                _cands = self.tweets_query(c, dict(p, count="200"),
+                                           me_id=me_id, social=True)
+                tweets = []
+                for t in _cands:
+                    if t["user_id"] in (me_id,) or t["user_id"] in _muted:
+                        continue
+                    if t["retweet_of"]:
+                        continue
+                    _ents = entities_for(clean_media_text(t["text"], []), c)
+                    if any(mn["id"] == me_id for mn in _ents["user_mentions"]):
+                        tweets.append(t)
+                tweets = tweets[:max(1, min(safe_int(p.get("count"), 50) or 50, 200))]
             elif norm == "/statuses/retweets_of_me":
-                tweets = c.execute(
+                if not me:
+                    return self.error(401, vm("auth"), 89)
+                _count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
+                _max = safe_int(p.get("max_id")); _since = safe_int(p.get("since_id"))
+                tweets = [t for t in c.execute(
                     "SELECT t.* FROM tweets t JOIN tweets o ON t.retweet_of=o.id"
                     " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
-                    " WHERE o.user_id=? ORDER BY t.id DESC LIMIT 100",
-                    (me_id,)).fetchall() if me else []
+                    " WHERE o.user_id=? AND (?=0 OR t.id<=?) AND (?=0 OR t.id>?)"
+                    " ORDER BY t.id DESC LIMIT 200",
+                    (me_id, _max, _max, _since, _since)).fetchall()
+                    if can_view_tweet(c, me_id, t)][: _count]
             elif norm in ("/statuses/user_timeline", "/statuses/media_timeline"):
-                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
-                extra = " AND media_ids<>''" if norm.endswith("media_timeline") else ""
-                tweets = self.tweets_query(c, p, "AND user_id=?" + extra,
-                                           (target["id"],)) if target else []
+                if p.get("user_id") or p.get("screen_name") or p.get("id"):
+                    target = self.find_user(c, p)
+                    if not target or is_banned(target):
+                        return self.error(404, vm("not_found_user"), 50)
+                else:
+                    target = me
+                if not target:
+                    return self.send_json([])
+                if not can_view_author(c, me_id, target):
+                    return self.send_json([])
+                if norm.endswith("media_timeline"):
+                    _cands = self.tweets_query(c, dict(p, count="200"),
+                                               "AND user_id=?", (target["id"],))
+                    tweets = []
+                    for t in _cands:
+                        _has = bool((t["media_ids"] or "").strip())
+                        if not _has and t["retweet_of"]:
+                            _o = c.execute("SELECT media_ids FROM tweets WHERE id=?",
+                                           (t["retweet_of"],)).fetchone()
+                            _has = bool(_o and (_o[0] or "").strip())
+                        if not _has and _col(t, "quoted_status_id", 0):
+                            _o = c.execute("SELECT media_ids FROM tweets WHERE id=?",
+                                           (t["quoted_status_id"],)).fetchone()
+                            _has = bool(_o and (_o[0] or "").strip())
+                        if _has and can_view_tweet(c, me_id, t):
+                            tweets.append(t)
+                    tweets = tweets[:max(1, min(safe_int(p.get("count"), 50) or 50, 200))]
+                else:
+                    _where = "AND user_id=?"
+                    if str(p.get("exclude_replies") or "").lower() in ("true", "1"):
+                        _where += " AND COALESCE(in_reply_to_status_id,0)=0"
+                    if str(p.get("include_rts") or "true").lower() in ("false", "0"):
+                        _where += " AND COALESCE(retweet_of,0)=0"
+                    if str(p.get("exclude_pinned_tweets") or "").lower() in ("true", "1"):
+                        _where += " AND id<>%d" % (_col(target, "pinned_tweet_id", 0) or 0)
+                    tweets = [t for t in self.tweets_query(
+                        c, p, _where, (target["id"],)) if can_view_tweet(c, me_id, t)]
             elif norm == "/favorites/list":
-                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
-                tweets = c.execute(
+                if p.get("user_id") or p.get("screen_name") or p.get("id"):
+                    target = self.find_user(c, p)
+                    if not target or is_banned(target):
+                        return self.error(404, vm("not_found_user"), 50)
+                else:
+                    target = me
+                if not target:
+                    return self.send_json([])
+                if target["id"] != me_id and _col(target, "protected", 0) \
+                        and not follows(c, me_id, target["id"]):
+                    return self.send_json([])
+                _count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
+                _max = safe_int(p.get("max_id")); _since = safe_int(p.get("since_id"))
+                tweets = [t for t in c.execute(
                     "SELECT t.* FROM tweets t JOIN favorites f ON f.tweet_id=t.id"
                     " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
-                    " WHERE f.user_id=? ORDER BY t.id DESC LIMIT 100",
-                    (target["id"],)).fetchall() if target else []
+                    " WHERE f.user_id=? AND (?=0 OR t.id<=?) AND (?=0 OR t.id>?)"
+                    " ORDER BY COALESCE(f.created_at,0) DESC, t.id DESC LIMIT 400",
+                    (target["id"], _max, _max, _since, _since)).fetchall()
+                    if can_view_tweet(c, me_id, t)][: _count]
             elif norm == "/lists/statuses":
-                _lid = safe_int(p.get("list_id"))
-                if not _lid and p.get("slug"):
-                    _owner = self.find_user(c, {"screen_name": p.get("owner_screen_name") or "",
-                                                "user_id": p.get("owner_id") or ""})
-                    _row = c.execute("SELECT id FROM lists WHERE slug=? AND owner_id=?",
-                                     (p["slug"], _owner["id"])).fetchone() if _owner else None
-                    _lid = _row[0] if _row else 0
-                tweets = c.execute(
+                _lst = self.find_list(c, p)
+                if not _lst:
+                    return self.error(404, vm("not_found_list"), 34)
+                if not self.list_visible(c, _lst, me_id):
+                    return self.error(403, vm("list_private"), 34)
+                _count = max(1, min(safe_int(p.get("count"), 50) or 50, 200))
+                _max = safe_int(p.get("max_id")); _since = safe_int(p.get("since_id"))
+                tweets = [t for t in c.execute(
                     "SELECT t.* FROM tweets t JOIN list_members m ON m.user_id=t.user_id"
                     " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
-                    " WHERE m.list_id=? ORDER BY t.id DESC LIMIT 100",
-                    (_lid,)).fetchall() if _lid else []
+                    " WHERE m.list_id=? AND (?=0 OR t.id<=?) AND (?=0 OR t.id>?)"
+                    " ORDER BY t.id DESC LIMIT 400",
+                    (_lst["id"], _max, _max, _since, _since)).fetchall()
+                    if can_view_tweet(c, me_id, t)][: _count]
             else:
-                tweets = self.tweets_query(c, p)
-            return self.send_json([tweet_obj(c, t, me_id) for t in tweets])
+                tweets = self.tweets_query(c, p, me_id=me_id, social=True,
+                                           home=bool(me_id))
+            return self.send_json([tweet_obj(c, t, me_id,
+                                             include_my_retweet=_inc_my_rt)
+                                   for t in tweets])
 
         # ---- Tweets ----
         if norm == "/statuses/update":
             if not me:
-                return self.error(401, "Could not authenticate you", 89)
+                return self.error(401, vm("auth"), 89)
             text = (p.get("status") or "").strip()
             media_ids = []
             _requested_media = re.findall(r"\d+", p.get("media_ids") or "")
+            if len(_requested_media) > 4:
+                return self.error(403, vm("media_many"), 195)
             for x in _requested_media:
                 _mr = media_row(c, x)
-                # only my completed media (or old media with no owner owner=0 From
-                # but an existing file); do not attach another account's media by its ID.
-                if _mr is not None and _mr["finalized"] \
-                        and (_mr["owner_id"] or 0) in (0, me_id) \
-                        and x not in media_ids:
+                if _mr is not None and (_mr["owner_id"] or 0) not in (0, me_id):
+                    return self.error(403, vm("media_other"), 195)
+                if _mr is None or not _mr["finalized"]:
+                    return self.error(403, vm("media_mixed"), 195)
+                if x not in media_ids:
                     media_ids.append(x)
-            if _requested_media and not media_ids:
-                # v20: never silently post text-only (or "missing text") when
-                # the user attached a photo that did not finish uploading.
-                return self.error(403, "The attached media did not finish "
-                                  "uploading. Check the connection and try "
-                                  "posting the photo/video again.", 195)
+            # quote from app: trailing status URL in text
+            quote = safe_int(p.get("quoted_status_id") or p.get("quote_status_id"))
+            _qurl, _qtext = extract_quote_url(text)
+            if _qurl and not quote:
+                quote = _qurl
+                text = _qtext
+            elif _qurl and _qurl == quote:
+                text = _qtext
+            reply = safe_int(p.get("in_reply_to_status_id"))
+            reply_t = c.execute("SELECT * FROM tweets WHERE id=?", (reply,)).fetchone() if reply else None
+            if reply and not reply_t:
+                return self.error(403, vm("reply_missing"), 144)
+            if quote:
+                _qt = c.execute("SELECT * FROM tweets WHERE id=?", (quote,)).fetchone()
+                if not _qt:
+                    return self.error(403, vm("quote_missing"), 144)
+                if not can_view_tweet(c, me_id, _qt):
+                    return self.error(403, vm("protected"), 179)
             gate = posting_gate(c, text, media=bool(media_ids), me=me)
             if gate:
                 return self.error(gate[0], gate[1], gate[2])
             if not text and not media_ids:
                 return self.error(403, "Missing status text", 170)
+            _clean = clean_media_text(text, media_ids)
+            _dup = c.execute(
+                "SELECT id FROM tweets WHERE user_id=? AND text=? AND created_at>=?"
+                " AND COALESCE(retweet_of,0)=0",
+                (me_id, _clean[:1000], int(time.time()) - 3600)).fetchone()
+            if _dup and _clean:
+                return self.error(403, vm("duplicate"), 187)
+            # media tags: respect allow_media_tagging (ignored if not allowed)
+            _tags = []
+            for _tid in re.findall(r"\d+", p.get("media_tags") or p.get("tagged_user_ids") or ""):
+                _tu = c.execute("SELECT * FROM users WHERE id=?",
+                                (safe_int(_tid),)).fetchone()
+                if _tu and media_tag_allowed(c, me_id, _tu):
+                    _tags.append(str(_tu["id"]))
+            _lat = _long = 0.0
+            try:
+                _lat = float(p.get("lat") or 0); _long = float(p.get("long") or p.get("lng") or 0)
+            except Exception:
+                _lat = _long = 0.0
             tid = next_id(c, "tweet", 700000000000000001)
-            reply = safe_int(p.get("in_reply_to_status_id"))
-            reply_t = c.execute("SELECT user_id FROM tweets WHERE id=?", (reply,)).fetchone() if reply else None
-            quote = safe_int(p.get("quoted_status_id") or p.get("quote_status_id"))
             c.execute("INSERT INTO tweets(id,user_id,text,created_at,in_reply_to_status_id,"
-                      "in_reply_to_user_id,media_ids,quoted_status_id)"
-                      " VALUES(?,?,?,?,?,?,?,?)",
-                      (tid, me_id, clean_media_text(text, media_ids)[:1000], int(time.time()), reply,
-                       reply_t[0] if reply_t else 0, ",".join(media_ids[:4]), quote))
+                      "in_reply_to_user_id,media_ids,quoted_status_id,possibly_sensitive,"
+                      "geo_lat,geo_long,place_id,place_name,lang,media_tags)"
+                      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (tid, me_id, _clean[:1000], int(time.time()), reply,
+                       reply_t["user_id"] if reply_t else 0, ",".join(media_ids[:4]),
+                       quote,
+                       1 if str(p.get("possibly_sensitive") or "").lower() in ("true", "1") else 0,
+                       _lat, _long, str(p.get("place_id") or "")[:60],
+                       str(p.get("place_name") or "")[:100],
+                       detect_lang(_clean), ",".join(_tags)))
             t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
             return self.send_json(tweet_obj(c, t, me_id))
         m = re.match(r"^/statuses/(destroy|retweet|unretweet)/(\d+)$", norm) or \
@@ -3357,15 +4388,6 @@ class Handler(BaseHTTPRequestHandler):
             if action == "destroy" and t["user_id"] == me_id:
                 c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
                 c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
-            if action == "destroy" and t["user_id"] == me_id:
-                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
-                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
-            if action == "destroy" and t["user_id"] == me_id:
-                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
-                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
-            if action == "destroy" and t["user_id"] == me_id:
-                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
-                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
             if action == "destroy" and t["user_id"] != me_id:
                 # used to respond 200 with fake success while the tweet remained
                 return self.error(403, "You cannot delete another user's status", 179)
@@ -3373,11 +4395,37 @@ class Handler(BaseHTTPRequestHandler):
                 au = c.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
                 if au and is_banned(au):
                     return self.error(404, "No status found with that ID", 144)
+                if not can_view_tweet(c, me_id, t):
+                    return self.error(403, vm("protected"), 179)
+                # retweet of a retweet resolves to the original
+                if action == "retweet" and t["retweet_of"]:
+                    _orig = c.execute("SELECT * FROM tweets WHERE id=?",
+                                      (t["retweet_of"],)).fetchone()
+                    if _orig:
+                        t = _orig; tid = t["id"]
             if action == "unretweet" and me:
                 c.execute("DELETE FROM tweets WHERE user_id=? AND retweet_of=?", (me_id, tid))
             elif action == "destroy" and me and t["user_id"] == me_id:
+                _gone_media = [x for x in (t["media_ids"] or "").split(",") if x.strip()]
                 c.execute("DELETE FROM tweets WHERE id=?", (tid,))
                 c.execute("DELETE FROM favorites WHERE tweet_id=?", (tid,))
+                for _mid in _gone_media:
+                    _ref = c.execute(
+                        "SELECT 1 FROM tweets WHERE media_ids LIKE ?"
+                        " OR media_ids LIKE ? OR media_ids LIKE ? OR media_ids=?",
+                        (_mid + ",%", "%," + _mid + ",%", "%," + _mid, _mid)).fetchone()
+                    _dmref = c.execute(
+                        "SELECT 1 FROM dms WHERE media_ids LIKE ? OR media_ids=?",
+                        ("%" + _mid + "%", _mid)).fetchone()
+                    if not _ref and not _dmref:
+                        _mr = c.execute("SELECT ext FROM media WHERE id=?",
+                                        (safe_int(_mid),)).fetchone()
+                        c.execute("DELETE FROM media WHERE id=?", (safe_int(_mid),))
+                        for _e in ([_mr[0]] if _mr else []) + ["jpg", "png", "gif", "mp4", "webp", "mov", "heic"]:
+                            try:
+                                os.remove(media_file_path(_mid, _e))
+                            except Exception:
+                                pass
             elif action == "retweet" and me:
                 _existing_rt = c.execute(
                     "SELECT * FROM tweets WHERE user_id=? AND retweet_of=?",
@@ -3405,7 +4453,11 @@ class Handler(BaseHTTPRequestHandler):
                     t = None
             if not t:
                 return self.error(404, "No status found with that ID", 144)
-            return self.send_json(tweet_obj(c, t, me_id))
+            if not can_view_tweet(c, me_id, t):
+                return self.error(403, vm("protected"), 179)
+            return self.send_json(tweet_obj(
+                c, t, me_id,
+                include_my_retweet=str(p.get("include_my_retweet") or "").lower() in ("true", "1")))
         if norm == "/statuses/lookup":
             ids = [int(x) for x in re.findall(r"\d+", p.get("id") or "")]
             out = []
@@ -3413,7 +4465,7 @@ class Handler(BaseHTTPRequestHandler):
                 t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
                 if t:
                     au = c.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
-                    if not (au and is_banned(au)):
+                    if not (au and is_banned(au)) and can_view_tweet(c, me_id, t):
                         out.append(tweet_obj(c, t, me_id))
             return self.send_json(out)
         if norm in ("/favorites/create", "/favorites/destroy"):
@@ -3425,8 +4477,11 @@ class Handler(BaseHTTPRequestHandler):
                     t = None
             if not t or not me:
                 return self.error(404, "No status found with that ID", 144)
+            if norm.endswith("create") and not can_view_tweet(c, me_id, t):
+                return self.error(403, vm("protected"), 179)
             if norm.endswith("create"):
-                c.execute("INSERT OR IGNORE INTO favorites(user_id,tweet_id) VALUES(?,?)", (me_id, tid))
+                c.execute("INSERT OR IGNORE INTO favorites(user_id,tweet_id,created_at)"
+                          " VALUES(?,?,?)", (me_id, tid, int(time.time())))
             else:
                 c.execute("DELETE FROM favorites WHERE user_id=? AND tweet_id=?", (me_id, tid))
             return self.send_json(tweet_obj(c, t, me_id))
@@ -3434,35 +4489,70 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Search and trends ----
         if norm in ("/search/tweets", "/search"):
             q = (p.get("q") or p.get("query") or "").strip()
-            tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'", (like_contains(q),)) if q \
-                else self.tweets_query(c, p)
+            _count = max(1, min(safe_int(p.get("count"), 20) or 20, 100))
+            tweets = []
+            if q:
+                _pp = dict(p); _pp["count"] = "200"
+                for t in self.tweets_query(c, _pp, me_id=me_id, social=True):
+                    _au = c.execute("SELECT screen_name FROM users WHERE id=?",
+                                    (t["user_id"],)).fetchone()
+                    if search_match(clean_media_text(t["text"], []),
+                                    _au[0] if _au else "", q):
+                        tweets.append(t)
+                    if len(tweets) > _count:
+                        break
+            _next = ""
+            if len(tweets) > _count:
+                _next = "?max_id=%d&q=%s" % (tweets[_count - 1]["id"] - 1,
+                                             _urlquote(q, safe=""))
+                tweets = tweets[:_count]
+            _since = safe_int(p.get("since_id"))
             return self.send_json({
                 "statuses": [tweet_obj(c, t, me_id) for t in tweets],
-                "search_metadata": {"completed_in": 0.01, "max_id": tweets[0]["id"] if tweets else 0,
+                "search_metadata": {"completed_in": 0.01,
+                                    "max_id": tweets[0]["id"] if tweets else 0,
                                     "max_id_str": str(tweets[0]["id"]) if tweets else "0",
-                                    "query": q, "count": len(tweets), "since_id": 0,
-                                    "since_id_str": "0", "refresh_url": ""}})
+                                    "query": q, "count": len(tweets),
+                                    "since_id": _since, "since_id_str": str(_since),
+                                    "next_results": _next,
+                                    "refresh_url": ("?since_id=%d&q=%s" % (
+                                        tweets[0]["id"] if tweets else _since,
+                                        _urlquote(q, safe="")))}})
         if norm == "/search/typeahead":
-            q = (p.get("q") or "").lstrip("@").lower()
+            q = (p.get("q") or "").strip().lstrip("@#").lower()
             if not q:
-                # requests prefetch periodic ones with no text: do not return all users
                 return self.send_json({"users": [], "topics": [],
                                        "hashtags": [], "oneclick": [],
                                        "events": [], "num_results": 0})
             limit = max(1, min(safe_int(p.get("count"), 10) or 10, 20))
-            users = [user_obj(c, u, me_id) for u in c.execute("SELECT * FROM users").fetchall()
-                     if not is_banned(u) and (q in u["screen_name"].lower() or q in u["name"].lower())][:limit]
-            tag_names = [t for t, _n in local_trend_counts(c)
-                         if q in t.lower().lstrip("#")][:limit]
-            return self.send_json({"users": users,
-                                   "topics": [{"topic": t} for t in tag_names],
-                                   "hashtags": [{"hashtag": t} for t in tag_names],
-                                   "oneclick": [],
-                                   "events": [], "num_results": len(users)})
+            _rtype = (p.get("result_type") or "").lower()
+            users = []
+            if _rtype in ("", "users", "user", "all"):
+                users = [user_obj(c, u, me_id) for u in c.execute("SELECT * FROM users").fetchall()
+                         if not is_banned(u) and (q in u["screen_name"].lower()
+                                                  or q in (u["name"] or "").lower())][:limit]
+            tag_names = []
+            if _rtype in ("", "topics", "hashtags", "all"):
+                tag_names = [t for t, _n in local_trend_counts(c, 50)
+                             if q in t.lower().lstrip("#")][:limit]
+            oneclick = []
+            if me:
+                for r in c.execute("SELECT * FROM saved_searches WHERE user_id=?"
+                                   " ORDER BY position, id", (me_id,)).fetchall():
+                    if q in (r["query"] or "").lower():
+                        oneclick.append({"query": r["query"], "name": r["query"]})
+            topics = [{"topic": t.lstrip("#")} for t in tag_names]
+            hashtags = [{"hashtag": t} for t in tag_names]
+            return self.send_json({"users": users, "topics": topics,
+                                   "hashtags": hashtags, "oneclick": oneclick,
+                                   "events": [],
+                                   "num_results": len(users) + len(topics)
+                                   + len(hashtags) + len(oneclick)})
         if norm in ("/trends/place", "/trends/plus"):
+            _woeid = safe_int(p.get("id") or p.get("woeid"), 1) or 1
             trends = [{"name": t, "url": "%s/search?q=%s" % (public_base(), _urlquote(t, safe="")),
-                       "promoted_content": None, "query": t, "tweet_volume": None}
-                      for t in local_trends(c)]
+                       "promoted_content": None, "query": t, "tweet_volume": n}
+                      for t, n, _f in _trend_data(c)]
             if norm == "/trends/plus":
                 # parser trends/plus in the client (search/s) is not a timeline parser:
                 # expects {modules:[{"trend":{name,target:{query},...}}],
@@ -3470,13 +4560,13 @@ class Handler(BaseHTTPRequestHandler):
                 # responding in the rich timeline format left it with no modules/metadata
                 # so the search/discover screen hung on opening.
                 modules = []
-                for i, (t, n) in enumerate(local_trend_counts(c)):
+                for i, (t, n, _first) in enumerate(_trend_data(c)):
                     modules.append({"trend": {
                         "name": t, "description": "", "meta_description": "",
                         "id": 0, "rank": i + 1,
                         # context.tweet_count.count the client reads it without checking
                         "context": {
-                            "trend_start_millis": int(time.time() * 1000),
+                            "trend_start_millis": int(_first * 1000),
                             "tweet_count": {"count": n,
                                             "duration_minutes": 60},
                             "related_queries": [],
@@ -3489,11 +4579,11 @@ class Handler(BaseHTTPRequestHandler):
                         "timestamp": int(time.time() * 1000),
                         "refresh_interval_millis": 300000,
                         "context_mode": "full",
-                        "woeid": {"name": "Worldwide", "id": 1},
+                        "woeid": {"name": "Worldwide", "id": _woeid},
                     }})
             return self.send_json([{"trends": trends, "as_of": tw_date(int(time.time())),
                                     "created_at": tw_date(int(time.time())),
-                                    "locations": [{"name": "Worldwide", "woeid": 1}]}])
+                                    "locations": [{"name": "Worldwide", "woeid": _woeid}]}])
         if norm in ("/trends/available", "/trends/closest"):
             loc = {"name": "Worldwide", "placeType": {"code": 19, "name": "Supername"},
                    "url": public_base(), "parentid": 0, "country": "",
@@ -3523,42 +4613,79 @@ class Handler(BaseHTTPRequestHandler):
                 for uid in re.findall(r"\d+", p.get("user_id") or ""):
                     u = c.execute("SELECT * FROM users WHERE id=?", (int(uid),)).fetchone()
                     if u: rows.append(u)
-            return self.send_json([user_obj(c, u, me_id) for u in rows if not is_banned(u)])
-        if norm in ("/friends/list", "/followers/list", "/friends/ids", "/followers/ids"):
-            target = self.find_user(c, p) or me
+            rows = [u for u in rows if not is_banned(u)]
+            if norm == "/users/search":
+                _count = max(1, min(safe_int(p.get("count"), 20) or 20, 100))
+                _page = max(1, safe_int(p.get("page"), 1) or 1)
+                rows = rows[(_page - 1) * _count:_page * _count]
+            return self.send_json([user_obj(c, u, me_id) for u in rows])
+        if norm in ("/friends/list", "/followers/list", "/friends/ids", "/followers/ids",
+                    "/followers/vit/list"):
+            if p.get("user_id") or p.get("screen_name") or p.get("id"):
+                target = self.find_user(c, p)
+                if not target or is_banned(target):
+                    return self.error(404, vm("not_found_user"), 50)
+            else:
+                target = me
             if not target:
-                return self.send_json({"users": [], "next_cursor": 0, "next_cursor_str": "0",
-                                       "previous_cursor": 0, "previous_cursor_str": "0"})
+                return self.send_json(cursor_obj([], 0))
             if norm.startswith("/friends"):
                 rows = c.execute("SELECT u.* FROM users u JOIN follows f ON f.followee_id=u.id"
-                                 " WHERE f.follower_id=? AND COALESCE(u.banned,0)=0", (target["id"],)).fetchall()
+                                 " WHERE f.follower_id=? AND COALESCE(u.banned,0)=0"
+                                 " ORDER BY u.id", (target["id"],)).fetchall()
             else:
                 rows = c.execute("SELECT u.* FROM users u JOIN follows f ON f.follower_id=u.id"
-                                 " WHERE f.followee_id=? AND COALESCE(u.banned,0)=0", (target["id"],)).fetchall()
+                                 " WHERE f.followee_id=? AND COALESCE(u.banned,0)=0"
+                                 " ORDER BY u.id", (target["id"],)).fetchall()
+            page, nxt = paginate_users(c, rows, p, me_id)
             if norm.endswith("/ids"):
-                return self.send_json({"ids": [u["id"] for u in rows],
-                                       "next_cursor": 0, "next_cursor_str": "0",
+                return self.send_json({"ids": [u["id"] for u in page],
+                                       "next_cursor": nxt, "next_cursor_str": str(nxt),
                                        "previous_cursor": 0, "previous_cursor_str": "0"})
-            return self.send_json({"users": [user_obj(c, u, me_id) for u in rows],
-                                   "next_cursor": 0, "next_cursor_str": "0",
-                                   "previous_cursor": 0, "previous_cursor_str": "0"})
+            return self.send_json(cursor_obj(
+                [user_obj(c, u, me_id) for u in page], nxt))
         if norm in ("/friendships/create", "/friendships/destroy"):
             target = self.find_user(c, p)
-            if not target or not me:
-                return self.error(404, "User not found", 50)
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            if not target:
+                return self.error(404, vm("not_found_user"), 50)
+            if target["id"] == me_id:
+                return self.error(403, vm("self"), 195)
             if norm.endswith("create"):
-                c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id) VALUES(?,?)", (me_id, target["id"]))
+                if is_banned(target):
+                    return self.error(403, vm("banned_user"), 64)
+                _ab, _ba = blocked_pair(c, me_id, target["id"])
+                if _ab or _ba:
+                    return self.error(403, vm("blocked"), 179)
+                if _col(target, "protected", 0) and not follows(c, me_id, target["id"]):
+                    c.execute("INSERT OR IGNORE INTO follow_requests"
+                              "(requester_id,target_id,created_at) VALUES(?,?,?)",
+                              (me_id, target["id"], int(time.time())))
+                else:
+                    c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id)"
+                              " VALUES(?,?)", (me_id, target["id"]))
             else:
                 c.execute("DELETE FROM follows WHERE follower_id=? AND followee_id=?",
                           (me_id, target["id"]))
+                c.execute("DELETE FROM follow_requests WHERE requester_id=?"
+                          " AND target_id=?", (me_id, target["id"]))
+            target = c.execute("SELECT * FROM users WHERE id=?",
+                               (target["id"],)).fetchone()
             return self.send_json(user_obj(c, target, me_id))
         if norm == "/friendships/show":
             target = self.find_user(c, p)
             # source_id/target_id are explicit in this client; otherwise, me ← the target
-            src = c.execute("SELECT * FROM users WHERE id=?",
-                            (safe_int(p.get("source_id")),)).fetchone() if p.get("source_id") else me
-            tgt = c.execute("SELECT * FROM users WHERE id=?",
-                            (safe_int(p.get("target_id")),)).fetchone() if p.get("target_id") else target
+            target = self.find_user(c, p)
+            def _by_sn(sn):
+                return c.execute("SELECT * FROM users WHERE screen_name=? COLLATE NOCASE",
+                                 ((sn or "").lstrip("@"),)).fetchone() if sn else None
+            src = (c.execute("SELECT * FROM users WHERE id=?",
+                             (safe_int(p.get("source_id")),)).fetchone()
+                   if p.get("source_id") else _by_sn(p.get("source_screen_name")) or me)
+            tgt = (c.execute("SELECT * FROM users WHERE id=?",
+                             (safe_int(p.get("target_id")),)).fetchone()
+                   if p.get("target_id") else _by_sn(p.get("target_screen_name")) or target)
             def _rel(a, b):
                 if not a or not b:
                     return {"id": 0, "id_str": "0", "screen_name": "",
@@ -3571,7 +4698,11 @@ class Handler(BaseHTTPRequestHandler):
                         "followed_by": c.execute(
                             "SELECT 1 FROM follows WHERE follower_id=? AND followee_id=?",
                             (b["id"], a["id"])).fetchone() is not None,
-                        "can_dm": True,
+                        "can_dm": dm_allowed(c, a["id"], b),
+                        "follow_request_sent": follow_requested(c, a["id"], b["id"]),
+                        "blocked_by": c.execute(
+                            "SELECT 1 FROM blocks WHERE user_id=? AND target_id=?",
+                            (b["id"], a["id"])).fetchone() is not None,
                         "blocking": c.execute(
                             "SELECT 1 FROM blocks WHERE user_id=? AND target_id=?",
                             (a["id"], b["id"])).fetchone() is not None,
@@ -3585,7 +4716,14 @@ class Handler(BaseHTTPRequestHandler):
                                                     "source": _rel(src, tgt)}})
         if norm == "/friendships/lookup":
             out = []
-            for uid in re.findall(r"\d+", p.get("user_id") or ""):
+            _lookup_ids = [safe_int(x) for x in re.findall(r"\d+", p.get("user_id") or "")]
+            for _sn in (p.get("screen_name") or "").split(","):
+                if _sn.strip():
+                    _u = c.execute("SELECT id FROM users WHERE screen_name=? COLLATE NOCASE",
+                                   (_sn.strip().lstrip("@"),)).fetchone()
+                    if _u:
+                        _lookup_ids.append(_u[0])
+            for uid in _lookup_ids:
                 u = c.execute("SELECT * FROM users WHERE id=?", (safe_int(uid),)).fetchone()
                 if not u or is_banned(u):
                     continue
@@ -3626,183 +4764,385 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Lists, messages, and more ----
         if norm == "/lists/create":
             if not me:
-                return self.error(401, "Could not authenticate you", 89)
+                return self.error(401, vm("auth"), 89)
+            _name = strip_controls(p.get("name") or "").strip()
+            if not _name or _utf16_len(_name) > 25:
+                return self.error(403, vm("list_name"), 195)
+            _mode = (p.get("mode") or "public").lower()
+            if _mode not in ("public", "private"):
+                return self.error(403, vm("list_mode"), 195)
+            _slug = slugify(_name) or "list"
+            _base, _i = _slug, 2
+            while c.execute("SELECT 1 FROM lists WHERE owner_id=? AND slug=?",
+                            (me_id, _slug)).fetchone():
+                _slug = "%s-%d" % (_base, _i); _i += 1
             lid = next_id(c, "list", 5001)
-            c.execute("INSERT INTO lists(id,owner_id,name,description,mode,created_at)"
-                      " VALUES(?,?,?,?,?,?)",
-                      (lid, me_id, (p.get("name") or "my list")[:25],
-                       (p.get("description") or "")[:100],
-                       p.get("mode") or "public", int(time.time())))
+            c.execute("INSERT INTO lists(id,owner_id,name,description,mode,created_at,slug)"
+                      " VALUES(?,?,?,?,?,?,?)",
+                      (lid, me_id, _name, (p.get("description") or "")[:100],
+                       _mode, int(time.time()), _slug))
             lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone()
             return self.send_json(self.list_obj(c, lst, me_id))
         if norm in ("/lists/list", "/lists/ownerships", "/lists/memberships",
                     "/lists/subscriptions", "/memberships", "/ownerships", "/subscriptions"):
-            target = self.find_user(c, p) or me
+            if p.get("user_id") or p.get("screen_name"):
+                target = self.find_user(c, p)
+                if not target:
+                    return self.error(404, vm("not_found_user"), 50)
+            else:
+                target = me
             if not target:
                 rows = []
             elif norm.endswith("memberships"):
                 rows = c.execute("SELECT l.* FROM lists l JOIN list_members m ON m.list_id=l.id"
-                                 " WHERE m.user_id=?", (target["id"],)).fetchall()
+                                 " WHERE m.user_id=? ORDER BY l.id", (target["id"],)).fetchall()
             elif norm.endswith("subscriptions"):
                 rows = c.execute("SELECT l.* FROM lists l JOIN list_subscribers m ON m.list_id=l.id"
-                                 " WHERE m.user_id=?", (target["id"],)).fetchall()
+                                 " WHERE m.user_id=? ORDER BY l.id", (target["id"],)).fetchall()
             else:
-                rows = c.execute("SELECT * FROM lists WHERE owner_id=?",
+                rows = c.execute("SELECT * FROM lists WHERE owner_id=? ORDER BY id",
                                  (target["id"],)).fetchall()
+            rows = [r for r in rows if self.list_visible(c, r, me_id)]
             if norm == "/lists/list":
                 return self.send_json([self.list_obj(c, r, me_id) for r in rows])
-            return self.send_json({"lists": [self.list_obj(c, r, me_id) for r in rows],
-                                   "next_cursor": 0, "next_cursor_str": "0",
+            _count = max(1, min(safe_int(p.get("count"), 100) or 100, 200))
+            _cursor = safe_int(p.get("cursor"))
+            _start = _cursor if _cursor > 0 else 0
+            _page = rows[_start:_start + _count]
+            _nxt = _start + _count if _start + _count < len(rows) else 0
+            return self.send_json({"lists": [self.list_obj(c, r, me_id) for r in _page],
+                                   "next_cursor": _nxt, "next_cursor_str": str(_nxt),
                                    "previous_cursor": 0, "previous_cursor_str": "0"})
         if norm in ("/lists/update", "/lists/destroy", "/lists/show"):
-            lid = safe_int(p.get("list_id"))
-            lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone()
+            lst = self.find_list(c, p)
             if not lst:
-                return self.error(404, "List not found", 34)
+                return self.error(404, vm("not_found_list"), 34)
+            lid = lst["id"]
+            if norm == "/lists/show" and not self.list_visible(c, lst, me_id):
+                return self.error(403, vm("list_private"), 34)
             if norm in ("/lists/update", "/lists/destroy") and (not me or lst["owner_id"] != me_id):
-                return self.error(403, "You can only change your own lists.", 34)
-            if norm == "/lists/destroy" and me and lst["owner_id"] == me_id:
-                c.execute("DELETE FROM lists WHERE id=?", (lid,))
+                return self.error(403, vm("list_private"), 34)
+            if norm == "/lists/destroy":
+                _obj = self.list_obj(c, lst, me_id)
                 c.execute("DELETE FROM list_members WHERE list_id=?", (lid,))
-            if norm == "/lists/update" and me and lst["owner_id"] == me_id:
-                if p.get("name"):
-                    c.execute("UPDATE lists SET name=? WHERE id=?", (p["name"][:25], lid))
+                c.execute("DELETE FROM list_subscribers WHERE list_id=?", (lid,))
+                c.execute("DELETE FROM lists WHERE id=?", (lid,))
+                _obj["member_count"] = 0; _obj["subscriber_count"] = 0
+                return self.send_json(_obj)
+            if norm == "/lists/update":
+                if p.get("name") is not None:
+                    _name = strip_controls(p["name"]).strip()
+                    if not _name or _utf16_len(_name) > 25:
+                        return self.error(403, vm("list_name"), 195)
+                    _slug = slugify(_name) or _col(lst, "slug", "") or "list"
+                    _base, _i = _slug, 2
+                    while c.execute("SELECT 1 FROM lists WHERE owner_id=? AND slug=?"
+                                    " AND id<>?", (me_id, _slug, lid)).fetchone():
+                        _slug = "%s-%d" % (_base, _i); _i += 1
+                    c.execute("UPDATE lists SET name=?, slug=? WHERE id=?",
+                              (_name, _slug, lid))
                 if p.get("description") is not None:
                     c.execute("UPDATE lists SET description=? WHERE id=?",
                               (p["description"][:100], lid))
+                if p.get("mode") is not None:
+                    _mode = str(p["mode"]).lower()
+                    if _mode not in ("public", "private"):
+                        return self.error(403, vm("list_mode"), 195)
+                    c.execute("UPDATE lists SET mode=? WHERE id=?", (_mode, lid))
                 lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone()
             return self.send_json(self.list_obj(c, lst, me_id))
         if norm in ("/lists/members/create", "/lists/members/destroy",
                     "/lists/members/show", "/lists/members", "/lists/subscribers",
                     "/lists/subscribers/create", "/lists/subscribers/destroy",
-                    "/lists/subscribers/show"):
-            lid = safe_int(p.get("list_id"))
+                    "/lists/subscribers/show", "/lists/members/create_all",
+                    "/lists/members/destroy_all"):
+            _lst = self.find_list(c, p)
+            if not _lst:
+                return self.error(404, vm("not_found_list"), 34)
+            lid = _lst["id"]
             target = self.find_user(c, p)
             table = "list_subscribers" if "/subscribers" in norm else "list_members"
-            # v20: members are changed by the list owner only; subscribing is
-            # always for myself. The named user is the member being added.
-            _lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone() if lid else None
-            if norm.endswith(("/create", "/destroy")):
+            if norm.endswith(("/create", "/destroy", "/create_all", "/destroy_all")):
                 if not me:
-                    return self.error(401, "Could not authenticate you", 89)
-                if table == "list_members" and (not _lst or _lst["owner_id"] != me_id):
-                    return self.error(403, "You can only change members of your own lists.", 34)
+                    return self.error(401, vm("auth"), 89)
+                if table == "list_members" and _lst["owner_id"] != me_id:
+                    return self.error(403, vm("list_private"), 34)
+                if table == "list_subscribers" and not self.list_visible(c, _lst, me_id):
+                    return self.error(403, vm("list_private"), 34)
+            elif not self.list_visible(c, _lst, me_id):
+                return self.error(403, vm("list_private"), 34)
+            if norm.endswith(("/create_all", "/destroy_all")):
+                _ids = [safe_int(x) for x in re.findall(r"\d+", p.get("user_id") or "")]
+                for _sn in (p.get("screen_name") or "").split(","):
+                    if _sn.strip():
+                        _u = c.execute("SELECT id FROM users WHERE screen_name=?"
+                                       " COLLATE NOCASE", (_sn.strip().lstrip("@"),)).fetchone()
+                        if _u:
+                            _ids.append(_u[0])
+                for _uid in _ids:
+                    if c.execute("SELECT 1 FROM users WHERE id=?", (_uid,)).fetchone():
+                        if norm.endswith("/create_all"):
+                            c.execute("INSERT OR IGNORE INTO %s(list_id,user_id)"
+                                      " VALUES(?,?)" % table, (lid, _uid))
+                        else:
+                            c.execute("DELETE FROM %s WHERE list_id=? AND user_id=?"
+                                      % table, (lid, _uid))
+                return self.send_json(self.list_obj(c, _lst, me_id))
             actor = target if table == "list_members" else me
-            if norm.endswith("/create") and actor and lid:
-                c.execute("INSERT OR IGNORE INTO %s(list_id,user_id) VALUES(?,?)" % table, (lid, actor["id"]))
-            if norm.endswith("/destroy") and actor and lid:
-                c.execute("DELETE FROM %s WHERE list_id=? AND user_id=?" % table,
-                          (lid, actor["id"]))
+            if norm.endswith("/create"):
+                if not actor:
+                    return self.error(404, vm("not_found_user"), 50)
+                c.execute("INSERT OR IGNORE INTO %s(list_id,user_id) VALUES(?,?)"
+                          % table, (lid, actor["id"]))
+                return self.send_json(self.list_obj(c, _lst, me_id))
+            if norm.endswith("/destroy"):
+                if actor:
+                    c.execute("DELETE FROM %s WHERE list_id=? AND user_id=?"
+                              % table, (lid, actor["id"]))
+                return self.send_json(self.list_obj(c, _lst, me_id))
             if norm.endswith("/show"):
-                return self.send_json(user_obj(c, target, me_id) if target else {})
+                if not target:
+                    return self.error(404, vm("not_found_user"), 50)
+                if not c.execute("SELECT 1 FROM %s WHERE list_id=? AND user_id=?"
+                                 % table, (lid, target["id"])).fetchone():
+                    return self.error(404, vm("not_found_user"), 50)
+                return self.send_json(user_obj(c, target, me_id))
             rows = c.execute("SELECT u.* FROM users u JOIN %s m ON m.user_id=u.id"
-                             " WHERE m.list_id=?" % table, (lid,)).fetchall()
-            return self.send_json({"users": [user_obj(c, u, me_id) for u in rows],
-                                   "next_cursor": 0, "next_cursor_str": "0",
-                                   "previous_cursor": 0, "previous_cursor_str": "0"})
+                             " WHERE m.list_id=? AND COALESCE(u.banned,0)=0"
+                             " ORDER BY u.id" % table, (lid,)).fetchall()
+            page, nxt = paginate_users(c, rows, p, me_id)
+            return self.send_json(cursor_obj(
+                [user_obj(c, u, me_id) for u in page], nxt))
         if norm in ("/direct_messages", "/direct_messages/sent"):
             if not me:
-                return self.send_json([])
-            col = "recipient_id" if norm == "/direct_messages" else "sender_id"
-            rows = c.execute("SELECT * FROM dms WHERE %s=? ORDER BY id DESC LIMIT 100" % col,
-                             (me_id,)).fetchall()
-            return self.send_json([{"id": d["id"], "id_str": str(d["id"]),
-                                    "text": media_token_text(clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []), [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else [])[0],
-                                    "entities": entities_for(clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []), c),
-                                    "media": [media_entity(c, x, *([clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()])] + list(media_token_text(clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()]), [y for y in (d["media_ids"] or "").split(",") if y.strip()])[1:]))) for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() and d["media_ids"] else [],
-                                    "created_at": tw_date(d["created_at"]),
-                                    "sender_id": d["sender_id"], "recipient_id": d["recipient_id"],
-                                    "sender": user_obj(c, c.execute(
-                                        "SELECT * FROM users WHERE id=?", (d["sender_id"],)).fetchone(), me_id),
-                                    "recipient": user_obj(c, c.execute(
-                                        "SELECT * FROM users WHERE id=?", (d["recipient_id"],)).fetchone(), me_id)}
-                                   for d in rows])
+                return self.error(401, vm("auth"), 89)
+            _rows, _more = self.dm_visible_rows(c, me_id, p=dict(p, count="200"))
+            if norm == "/direct_messages/sent":
+                _rows = [d for d in _rows if d["sender_id"] == me_id]
+            else:
+                _rows = [d for d in _rows if d["recipient_id"] == me_id
+                         or (self.dm_conv_of(d) not in
+                             ("%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"]))))
+                             and d["sender_id"] != me_id)]
+            _count = max(1, min(safe_int(p.get("count"), 20) or 20, 200))
+            _max = safe_int(p.get("max_id")); _since = safe_int(p.get("since_id"))
+            _rows = [d for d in _rows if (not _max or d["id"] <= _max)
+                     and (not _since or d["id"] > _since)][: _count]
+            def _classic(d):
+                _e = self.dm_entry(c, d, me_id)["message"]["message_data"]
+                _su = c.execute("SELECT * FROM users WHERE id=?",
+                                (d["sender_id"],)).fetchone()
+                _ru = c.execute("SELECT * FROM users WHERE id=?",
+                                (d["recipient_id"],)).fetchone()
+                return {"id": d["id"], "id_str": str(d["id"]),
+                        "text": _e["text"], "entities": _e["entities"],
+                        "created_at": tw_date(d["created_at"]),
+                        "sender_id": d["sender_id"],
+                        "recipient_id": d["recipient_id"],
+                        "sender_id_str": str(d["sender_id"]),
+                        "recipient_id_str": str(d["recipient_id"]),
+                        "sender": user_obj(c, _su, me_id) if _su else {},
+                        "recipient": user_obj(c, _ru, me_id) if _ru else {}}
+            return self.send_json([_classic(d) for d in _rows])
         if norm in ("/dm/new", "/direct_messages/new"):
             if not me:
-                return self.error(401, "Could not authenticate you", 89)
+                return self.error(401, vm("auth"), 89)
             text = (p.get("text") or "").strip()
-            recipients = [safe_int(x) for x in re.findall(r"\d+", p.get("recipient_ids") or p.get("user_id") or "")]
-            if not recipients and p.get("conversation_id"):
-                ids = [safe_int(x) for x in re.findall(r"\d+", p["conversation_id"])]
-                recipients = [i for i in ids if i != me_id][:1]
+            recipients = [safe_int(x) for x in re.findall(
+                r"\d+", p.get("recipient_ids") or p.get("recipient_id")
+                or p.get("user_id") or "")]
+            conv_id = (p.get("conversation_id") or "").strip()
+            if conv_id and not recipients:
+                recipients = [i for i in self.dm_participant_ids(c, conv_id)
+                              if i != me_id]
+                if me_id not in self.dm_participant_ids(c, conv_id):
+                    return self.error(403, vm("dm_conv"), 32)
             if not recipients and p.get("screen_name"):
                 t = self.find_user(c, p)
                 recipients = [t["id"]] if t else []
+            recipients = [r for r in dict.fromkeys(recipients) if r]
+            if recipients == [me_id]:
+                return self.error(403, vm("dm_self"), 195)
+            recipients = [r for r in recipients if r != me_id]
             dm_media = []
-            _dm_requested = re.findall(r"\d+", p.get("media_ids") or "")
+            _dm_requested = re.findall(r"\d+", p.get("media_ids")
+                                       or p.get("media_id") or "")
             for x in _dm_requested:
                 _mr = media_row(c, x)
-                if _mr is not None and _mr["finalized"] \
-                        and (_mr["owner_id"] or 0) in (0, me_id) and x not in dm_media:
+                if _mr is not None and (_mr["owner_id"] or 0) not in (0, me_id):
+                    return self.error(403, vm("media_other"), 195)
+                if _mr is None or not _mr["finalized"]:
+                    return self.error(403, vm("media_mixed"), 195)
+                if x not in dm_media:
                     dm_media.append(x)
-            if _dm_requested and not dm_media:
-                return self.error(403, "The attached media did not finish "
-                                  "uploading. Try sending the photo/video again.", 195)
-            if (not text and not dm_media) or not recipients:
+            _tweet_id = safe_int(p.get("tweet_id") or p.get("shared_tweet_id"))
+            if _tweet_id and not c.execute("SELECT 1 FROM tweets WHERE id=?",
+                                           (_tweet_id,)).fetchone():
+                return self.error(404, "No status found with that ID", 144)
+            if (not text and not dm_media and not _tweet_id) or not recipients:
                 return self.error(403, "Missing text or recipient", 32)
-            rows = []
             for rid in recipients:
                 ru = c.execute("SELECT * FROM users WHERE id=?", (rid,)).fetchone()
                 if not ru or is_banned(ru):
-                    continue
-                did = next_id(c, "dm", 900000000000000001)
-                c.execute("INSERT INTO dms(id,sender_id,recipient_id,text,created_at,media_ids)"
-                          " VALUES(?,?,?,?,?,?)", (did, me_id, rid, clean_media_text(text, dm_media)[:1000],
-                                                   int(time.time()), ",".join(dm_media[:4])))
-                rows.append(c.execute("SELECT * FROM dms WHERE id=?", (did,)).fetchone())
-            if not rows:
-                return self.error(403, "Recipient not found on this server.", 34)
-            return self.send_json(self.dm_payload(c, me_id, rows))
+                    return self.error(403, vm("not_found_user"), 34)
+                if not conv_id and not dm_allowed(c, me_id, ru):
+                    return self.error(403, vm("dm_none"), 179)
+            if conv_id:
+                _cid = conv_id
+            elif len(recipients) > 1:
+                _cid = str(next_id(c, "dmconv", 600000000000000001))
+                c.execute("INSERT OR REPLACE INTO dm_conversations"
+                          "(id,name,created_by,created_at,sort_ts) VALUES(?,?,?,?,?)",
+                          (_cid, "", me_id, int(time.time()), int(time.time())))
+                for _uid in [me_id] + recipients:
+                    c.execute("INSERT OR IGNORE INTO dm_participants"
+                              "(conv_id,user_id) VALUES(?,?)", (_cid, _uid))
+            else:
+                _cid = "%d-%d" % tuple(sorted((me_id, recipients[0])))
+            did = next_id(c, "dm", 900000000000000001)
+            c.execute("INSERT INTO dms(id,sender_id,recipient_id,text,created_at,"
+                      "media_ids,conversation_id,attachment_tweet_id,request_id)"
+                      " VALUES(?,?,?,?,?,?,?,?,?)",
+                      (did, me_id, recipients[0] if len(recipients) == 1 else 0,
+                       clean_media_text(text, dm_media)[:1000], int(time.time()),
+                       ",".join(dm_media[:4]), _cid, _tweet_id,
+                       str(p.get("request_id") or "")[:60]))
+            c.execute("DELETE FROM dm_hidden WHERE conv_id=?", (_cid,))
+            row = c.execute("SELECT * FROM dms WHERE id=?", (did,)).fetchone()
+            if norm == "/direct_messages/new":
+                _e = self.dm_entry(c, row, me_id)["message"]["message_data"]
+                _ru = c.execute("SELECT * FROM users WHERE id=?",
+                                (recipients[0],)).fetchone()
+                return self.send_json({
+                    "id": did, "id_str": str(did), "text": _e["text"],
+                    "entities": _e["entities"],
+                    "created_at": tw_date(row["created_at"]),
+                    "sender_id": me_id, "recipient_id": recipients[0],
+                    "sender_id_str": str(me_id),
+                    "recipient_id_str": str(recipients[0]),
+                    "sender": user_obj(c, me, me_id),
+                    "recipient": user_obj(c, _ru, me_id) if _ru else {}})
+            _payload = self.dm_payload(c, me_id, [row])
+            if p.get("request_id"):
+                _payload["request_id"] = str(p["request_id"])
+            return self.send_json(_payload)
         if norm in ("/dm/user_inbox", "/dm/user_updates"):
             if not me:
-                return self.send_json(self.dm_payload(c, None, []))
-            rows = c.execute("SELECT d.* FROM dms d JOIN users su ON su.id=d.sender_id"
-                             " AND COALESCE(su.banned,0)=0"
-                             " WHERE d.sender_id=? OR d.recipient_id=?"
-                             " ORDER BY d.id DESC LIMIT 100", (me_id, me_id)).fetchall()
-            return self.send_json(self.dm_payload(c, me_id, rows))
+                return self.error(401, vm("auth"), 89)
+            _pp = dict(p)
+            if norm == "/dm/user_updates" and p.get("cursor"):
+                _pp["max_id"] = p["cursor"]
+            rows, _more = self.dm_visible_rows(c, me_id, p=_pp)
+            return self.send_json(self.dm_payload(
+                c, me_id, rows, has_more=_more, envelope="user_inbox"))
         if norm == "/dm/conversation":
             if not me:
-                return self.error(401, "Could not authenticate you", 89)
-            ids = [safe_int(x) for x in re.findall(r"\d+", p.get("conversation_id") or "")]
-            if len(ids) >= 2 and me_id not in ids:
-                # the conversation is for participants only; account IDs are sequential
-                # so knowing them must not open other people's messages (important on hosting).
-                return self.error(403, "Not a participant in this conversation", 32)
-            if len(ids) >= 2:
-                rows = c.execute(
-                    "SELECT * FROM dms WHERE (sender_id=? AND recipient_id=?)"
-                    " OR (sender_id=? AND recipient_id=?) ORDER BY id DESC LIMIT 100",
-                    (ids[0], ids[1], ids[1], ids[0])).fetchall()
-            elif me:
-                rows = c.execute("SELECT * FROM dms WHERE sender_id=? OR recipient_id=?"
-                                 " ORDER BY id DESC LIMIT 100", (me_id, me_id)).fetchall()
-            else:
-                rows = []
-            return self.send_json(self.dm_payload(c, me_id, rows))
+                return self.error(401, vm("auth"), 89)
+            conv_id = (p.get("conversation_id") or "").strip()
+            if not conv_id:
+                return self.error(403, vm("dm_conv"), 32)
+            parts = self.dm_participant_ids(c, conv_id)
+            if me_id not in parts:
+                return self.error(403, vm("dm_conv"), 32)
+            rows, _more = self.dm_visible_rows(c, me_id, conv_id=conv_id, p=p)
+            return self.send_json(self.dm_payload(
+                c, me_id, rows, has_more=_more, envelope="conversation"))
         if norm == "/dm/permissions":
-            return self.send_json({"permissions": {}})
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            _ids = [safe_int(x) for x in re.findall(r"\d+", p.get("user_id") or "")]
+            _sns = [x.strip().lstrip("@") for x in
+                    (p.get("screen_name") or "").split(",") if x.strip()]
+            _users, _id_keys, _sn_keys = {}, {}, {}
+            for _uid in _ids:
+                _u = c.execute("SELECT * FROM users WHERE id=?", (_uid,)).fetchone()
+                if _u:
+                    _can = dm_allowed(c, me_id, _u)
+                    _users[str(_uid)] = {"can_dm": _can,
+                                         "can_dm_group": _can}
+                    _id_keys[str(_uid)] = _can
+            for _sn in _sns:
+                _u = c.execute("SELECT * FROM users WHERE screen_name=?"
+                               " COLLATE NOCASE", (_sn,)).fetchone()
+                if _u:
+                    _can = dm_allowed(c, me_id, _u)
+                    _users[str(_u["id"])] = {"can_dm": _can,
+                                             "can_dm_group": _can}
+                    _sn_keys[_u["screen_name"]] = _can
+            return self.send_json({"permissions": {
+                "id_keys": _id_keys, "screen_name_keys": _sn_keys,
+                "users": _users}})
         if norm in ("/dm/conversation/delete", "/dm/destroy",
                     "/direct_messages/destroy"):
-            if me:
-                ids = [safe_int(x) for x in re.findall(r"\d+", p.get("conversation_id") or "")]
-                other = [i for i in ids if i != me_id]
-                if norm.endswith("/destroy") and safe_int(p.get("dm_id") or p.get("id")):
-                    c.execute("DELETE FROM dms WHERE id=? AND (sender_id=? OR recipient_id=?)",
-                              (safe_int(p.get("dm_id") or p.get("id")), me_id, me_id))
-                elif other:
-                    c.execute("DELETE FROM dms WHERE (sender_id=? AND recipient_id=?)"
-                              " OR (sender_id=? AND recipient_id=?)",
-                              (me_id, other[0], other[0], me_id))
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            _mid = safe_int(p.get("dm_id") or p.get("id"))
+            if norm.endswith("/destroy") and _mid:
+                c.execute("INSERT OR IGNORE INTO dm_hidden_msgs(user_id,dm_id)"
+                          " VALUES(?,?)", (me_id, _mid))
+            else:
+                conv_id = (p.get("conversation_id") or "").strip()
+                if conv_id:
+                    c.execute("INSERT OR IGNORE INTO dm_hidden(user_id,conv_id)"
+                              " VALUES(?,?)", (me_id, conv_id))
             return self.send_json(self.dm_payload(c, me_id, []))
         if norm.startswith("/dm/") and any(k in norm for k in (
-                "mark_read", "update_last_seen", "update_name", "add_participants",
-                "enable_notifications", "disable_notifications")):
-            # locally: no read state/groups yet; respond in a format DM that is correct instead of {}
-            rows = c.execute("SELECT * FROM dms WHERE sender_id=? OR recipient_id=?"
-                             " ORDER BY id DESC LIMIT 100", (me_id, me_id)).fetchall() if me else []
-            return self.send_json(self.dm_payload(c, me_id, rows))
+                "mark_read", "update_last_seen", "update_name",
+                "add_participants", "enable_notifications",
+                "disable_notifications", "report_spam")):
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            conv_id = (p.get("conversation_id") or "").strip()
+            if "report_spam" in norm:
+                _target = self.find_user(c, p)
+                if _target and _target["id"] != me_id:
+                    self.do_block(c, me_id, _target["id"])
+                return self.send_json(self.dm_payload(c, me_id, []))
+            if "update_last_seen" in norm or "mark_read" in norm:
+                _ev = safe_int(p.get("last_seen_event_id")
+                               or p.get("event_id") or p.get("id"))
+                if _ev:
+                    c.execute("UPDATE users SET dm_last_seen=MAX(COALESCE(dm_last_seen,0),?)"
+                              " WHERE id=?", (_ev, me_id))
+                    if conv_id:
+                        c.execute("INSERT OR IGNORE INTO dm_participants"
+                                  "(conv_id,user_id) VALUES(?,?)", (conv_id, me_id))
+                        c.execute("UPDATE dm_participants SET last_read_event_id=?"
+                                  " WHERE conv_id=? AND user_id=?",
+                                  (_ev, conv_id, me_id))
+                rows, _more = self.dm_visible_rows(c, me_id, p=p)
+                return self.send_json(self.dm_payload(
+                    c, me_id, rows, has_more=_more, envelope="user_inbox"))
+            if not conv_id or me_id not in self.dm_participant_ids(c, conv_id):
+                return self.error(403, vm("dm_conv"), 32)
+            if "update_name" in norm:
+                c.execute("INSERT OR IGNORE INTO dm_conversations(id,created_by)"
+                          " VALUES(?,?)", (conv_id, me_id))
+                c.execute("UPDATE dm_conversations SET name=? WHERE id=?",
+                          (strip_controls(p.get("name") or "").strip()[:50], conv_id))
+            elif "add_participants" in norm:
+                _new = [safe_int(x) for x in re.findall(
+                    r"\d+", p.get("user_id") or p.get("recipient_ids") or "")]
+                # promote a 1-1 into a group conversation row
+                c.execute("INSERT OR IGNORE INTO dm_conversations(id,created_by)"
+                          " VALUES(?,?)", (conv_id, me_id))
+                for _uid in self.dm_participant_ids(c, conv_id) + _new:
+                    if c.execute("SELECT 1 FROM users WHERE id=?",
+                                 (_uid,)).fetchone():
+                        c.execute("INSERT OR IGNORE INTO dm_participants"
+                                  "(conv_id,user_id) VALUES(?,?)", (conv_id, _uid))
+            elif "notifications" in norm:
+                c.execute("INSERT OR IGNORE INTO dm_participants(conv_id,user_id)"
+                          " VALUES(?,?)", (conv_id, me_id))
+                c.execute("UPDATE dm_participants SET notifications_disabled=?"
+                          " WHERE conv_id=? AND user_id=?",
+                          (1 if "disable" in norm else 0, conv_id, me_id))
+            rows, _more = self.dm_visible_rows(c, me_id, conv_id=conv_id, p=p)
+            return self.send_json(self.dm_payload(
+                c, me_id, rows, has_more=_more, envelope="conversation"))
         if norm.startswith("/dm/") or norm.startswith("/direct_messages"):
+            if not me:
+                return self.error(401, vm("auth"), 89)
             return self.send_json(self.dm_payload(c, me_id, []))
         if norm in ("/media/upload", "/statuses/update_with_media"):
             # this client's protocol is chunked by headers, not by parameters:
@@ -3845,6 +5185,12 @@ class Handler(BaseHTTPRequestHandler):
                                     tail = (tail + block)[-2097152:]
                 if assembled:
                     typ, ctype, ext, w, h, dur = sniff_media(data + tail)
+                    _vok, _vwhy = validate_image_bytes(data + tail) \
+                        if typ in ("photo", "animated_gif") else (True, "")
+                    if ctype == "image/heic" or not _vok:
+                        try: os.remove(tmp_path)
+                        except OSError: pass
+                        return ("HEIC" if ctype == "image/heic" else None)
                     if ctype == "application/octet-stream":
                         try: os.remove(tmp_path)
                         except OSError: pass
@@ -3928,6 +5274,8 @@ class Handler(BaseHTTPRequestHandler):
             if phase == "STATUS":
                 mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
                 _row = media_row(c, mid) if mid else None
+                if _row is None:
+                    return self.error(404, "Media not found", 34)
                 if _row is not None and _row["finalized"]:
                     return self.send_json({"media_id": mid, "media_id_string": str(mid),
                                            "processing_info": {"state": "succeeded",
@@ -3942,7 +5290,16 @@ class Handler(BaseHTTPRequestHandler):
                                  (mid,)).fetchone()
                 if _own is not None and (_own[0] or 0) not in (0, me_id):
                     return self.error(403, "Media belongs to another account", 32)
+                _existing = media_row(c, mid) if mid else None
+                if _existing is not None and _existing["finalized"] and _existing["size"]:
+                    return self.send_json(
+                        {"media_id": mid, "media_id_string": str(mid),
+                         "size": _existing["size"], "expires_after_secs": 86400,
+                         "processing_info": {"state": "succeeded",
+                                             "progress_percent": 100}}, 201)
                 _resp = finalize_media(mid)
+                if _resp == "HEIC":
+                    return self.error(400, vm("heic"), 32)
                 if _resp is None:
                     return self.error(400, "Incomplete or unsupported media upload", 32)
                 # FINALIZE answers 201 Created in the real upload API.
@@ -3962,10 +5319,15 @@ class Handler(BaseHTTPRequestHandler):
                 with open(os.path.join(seg_dir, "000000"), "wb") as f:
                     f.write(data)
             resp = finalize_media(mid)
+            if resp == "HEIC":
+                return self.error(400, vm("heic"), 32)
             if resp is None:
                 return self.error(400, "Incomplete or unsupported media upload", 32)
             if norm == "/statuses/update_with_media" and me and data:
                 text = (p.get("status") or "").strip()
+                _gate = posting_gate(c, text, media=True, me=me)
+                if _gate:
+                    return self.error(_gate[0], _gate[1], _gate[2])
                 tid = next_id(c, "tweet", 700000000000000001)
                 c.execute("INSERT INTO tweets(id,user_id,text,created_at,media_ids)"
                           " VALUES(?,?,?,?,?)", (tid, me_id, clean_media_text(text, [str(mid)])[:1000],
@@ -3977,64 +5339,146 @@ class Handler(BaseHTTPRequestHandler):
             # 202 Accepted is the only status that yields media_id_string.
             return self.send_json(resp, 202)
         if norm in ("/users/report_spam", "/statuses/report_spam"):
-            # v20: reporting is a local no-op acknowledgement; it used to
-            # silently mute the reported account.
+            if not me:
+                return self.error(401, vm("auth"), 89)
             target = self.find_user(c, p)
+            if norm == "/statuses/report_spam" and not target:
+                _t = c.execute("SELECT user_id FROM tweets WHERE id=?",
+                               (safe_int(p.get("id")),)).fetchone()
+                if _t:
+                    target = c.execute("SELECT * FROM users WHERE id=?",
+                                       (_t[0],)).fetchone()
+            if target and target["id"] != me_id and str(
+                    p.get("perform_block") or "").lower() in ("true", "1"):
+                self.do_block(c, me_id, target["id"])
             return self.send_json(user_obj(c, target, me_id) if target else {})
         if norm in ("/blocks/create", "/blocks/destroy", "/mutes/users/create",
                     "/mutes/users/destroy"):
             target = self.find_user(c, p)
-            if me and target:
-                table = "blocks" if norm.startswith("/blocks") else "mutes"
-                if norm.endswith("/create"):
-                    c.execute("INSERT OR IGNORE INTO %s(user_id,target_id) VALUES(?,?)" % table,
-                              (me_id, target["id"]))
-                elif norm.endswith("/destroy"):
-                    c.execute("DELETE FROM %s WHERE user_id=? AND target_id=?" % table,
-                              (me_id, target["id"]))
-            return self.send_json(user_obj(c, target, me_id) if target else {})
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            if not target:
+                return self.error(404, vm("not_found_user"), 50)
+            if target["id"] == me_id:
+                return self.error(403, vm("self"), 195)
+            table = "blocks" if norm.startswith("/blocks") else "mutes"
+            if norm.endswith("/create"):
+                if table == "blocks":
+                    self.do_block(c, me_id, target["id"])
+                else:
+                    c.execute("INSERT OR IGNORE INTO mutes(user_id,target_id)"
+                              " VALUES(?,?)", (me_id, target["id"]))
+            else:
+                c.execute("DELETE FROM %s WHERE user_id=? AND target_id=?" % table,
+                          (me_id, target["id"]))
+            target = c.execute("SELECT * FROM users WHERE id=?",
+                               (target["id"],)).fetchone()
+            return self.send_json(user_obj(c, target, me_id))
         if norm in ("/blocks/list", "/mutes/users/list", "/blocks/ids", "/mutes/users/ids"):
             table = "blocks" if norm.startswith("/blocks") else "mutes"
             rows = c.execute("SELECT u.* FROM users u JOIN %s b ON b.target_id=u.id"
-                             " WHERE b.user_id=?" % table, (me_id,)).fetchall() if me else []
+                             " WHERE b.user_id=? ORDER BY u.id" % table,
+                             (me_id,)).fetchall() if me else []
+            page, nxt = paginate_users(c, rows, p, me_id)
             if norm.endswith("/ids"):
-                return self.send_json({"ids": [u["id"] for u in rows], "next_cursor": 0,
-                                       "next_cursor_str": "0", "previous_cursor": 0,
+                return self.send_json({"ids": [u["id"] for u in page],
+                                       "next_cursor": nxt,
+                                       "next_cursor_str": str(nxt),
+                                       "previous_cursor": 0,
                                        "previous_cursor_str": "0"})
+            return self.send_json(cursor_obj(
+                [user_obj(c, u, me_id) for u in page], nxt))
             return self.send_json({"users": [user_obj(c, u, me_id) for u in rows],
                                    "next_cursor": 0, "next_cursor_str": "0",
                                    "previous_cursor": 0, "previous_cursor_str": "0"})
         if norm in ("/friendships/incoming", "/friendships/outgoing",
                     "/friendships/no_retweets/ids"):
-            return self.send_json({"ids": [], "next_cursor": 0, "next_cursor_str": "0",
-                                   "previous_cursor": 0, "previous_cursor_str": "0"})
-        if norm in ("/friendships/update", "/friendships/accept", "/friendships/cancel"):
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            if norm.endswith("incoming"):
+                _ids = [r[0] for r in c.execute(
+                    "SELECT requester_id FROM follow_requests WHERE target_id=?"
+                    " ORDER BY created_at, requester_id", (me_id,))]
+            elif norm.endswith("outgoing"):
+                _ids = [r[0] for r in c.execute(
+                    "SELECT target_id FROM follow_requests WHERE requester_id=?"
+                    " ORDER BY created_at, target_id", (me_id,))]
+            else:
+                _ids = [r[0] for r in c.execute(
+                    "SELECT followee_id FROM follows WHERE follower_id=?"
+                    " AND COALESCE(want_retweets,1)=0 ORDER BY followee_id",
+                    (me_id,))]
+            _count = max(1, min(safe_int(p.get("count"), 100) or 100, 200))
+            _cursor = safe_int(p.get("cursor"))
+            _start = _cursor if _cursor > 0 else 0
+            _page = _ids[_start:_start + _count]
+            _nxt = _start + _count if _start + _count < len(_ids) else 0
+            return self.send_json({"ids": _page, "next_cursor": _nxt,
+                                   "next_cursor_str": str(_nxt),
+                                   "previous_cursor": 0,
+                                   "previous_cursor_str": "0"})
+        if norm in ("/friendships/update", "/friendships/accept",
+                    "/friendships/deny", "/friendships/cancel"):
             target = self.find_user(c, p)
-            if me and target and norm.endswith("/update"):
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            if not target:
+                return self.error(404, vm("not_found_user"), 50)
+            if norm.endswith("/accept"):
+                if follow_requested(c, target["id"], me_id):
+                    c.execute("DELETE FROM follow_requests WHERE requester_id=?"
+                              " AND target_id=?", (target["id"], me_id))
+                    c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id)"
+                              " VALUES(?,?)", (target["id"], me_id))
+            elif norm.endswith("/deny"):
+                c.execute("DELETE FROM follow_requests WHERE requester_id=?"
+                          " AND target_id=?", (target["id"], me_id))
+            elif norm.endswith("/cancel"):
+                c.execute("DELETE FROM follow_requests WHERE requester_id=?"
+                          " AND target_id=?", (me_id, target["id"]))
+            elif norm.endswith("/update"):
                 if "retweets" in p:
-                    c.execute("UPDATE follows SET want_retweets=? WHERE follower_id=? AND followee_id=?",
+                    c.execute("UPDATE follows SET want_retweets=? WHERE follower_id=?"
+                              " AND followee_id=?",
                               (1 if str(p["retweets"]).lower() in ("true", "1") else 0,
                                me_id, target["id"]))
                 if "device" in p:
-                    c.execute("UPDATE follows SET notifications=? WHERE follower_id=? AND followee_id=?",
+                    c.execute("UPDATE follows SET notifications=? WHERE follower_id=?"
+                              " AND followee_id=?",
                               (1 if str(p["device"]).lower() in ("true", "1") else 0,
                                me_id, target["id"]))
-            return self.send_json(user_obj(c, target, me_id) if target else {})
+            return self.send_json(user_obj(c, target, me_id))
         if norm in ("/friendships/create_all", "/friendships/destroy_all"):
             out = []
             for uid in re.findall(r"\d+", p.get("user_id") or ""):
                 t = c.execute("SELECT * FROM users WHERE id=?", (safe_int(uid),)).fetchone()
-                if me and t:
+                if me and t and t["id"] != me_id:
                     if norm.endswith("create_all"):
-                        c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id) VALUES(?,?)", (me_id, t["id"]))
+                        _ab, _ba = blocked_pair(c, me_id, t["id"])
+                        if is_banned(t) or _ab or _ba:
+                            continue
+                        if _col(t, "protected", 0) and not follows(c, me_id, t["id"]):
+                            c.execute("INSERT OR IGNORE INTO follow_requests"
+                                      "(requester_id,target_id,created_at) VALUES(?,?,?)",
+                                      (me_id, t["id"], int(time.time())))
+                        else:
+                            c.execute("INSERT OR IGNORE INTO follows(follower_id,followee_id) VALUES(?,?)", (me_id, t["id"]))
                     else:
                         c.execute("DELETE FROM follows WHERE follower_id=? AND followee_id=?",
                                   (me_id, t["id"]))
                     out.append(user_obj(c, t, me_id))
             return self.send_json(out)
         if norm in ("/users/extended_profile", "/business_profiles/show"):
-            u = self.find_user(c, p) or me
-            return self.send_json(user_obj(c, u, me_id) if u else {})
+            if p.get("user_id") or p.get("screen_name") or p.get("id"):
+                u = self.find_user(c, p)
+                if not u or is_banned(u):
+                    return self.error(404, vm("not_found_user"), 50)
+            else:
+                u = me
+            if not u:
+                return self.error(404, vm("not_found_user"), 50)
+            return self.send_json({"id": u["id"], "id_str": str(u["id"]),
+                                   "birthdate": birthdate_obj(u)})
         if norm == "/users/email_phone_info":
             return self.send_json({"email": (me["email"] if me else "") or "",
                                    "phone_number": (me["phone"] if me else "") or ""})
@@ -4044,27 +5488,44 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"translation": t["text"] if t else "",
                                    "translated_text": t["text"] if t else ""})
         if norm == "/conversation/show":
-            # v23: detail parser (type 3) expects a bare array of statuses:
-            # ancestors of the focal post + its replies, chronological.
             fid = safe_int(p.get("id") or p.get("root_tweet_id"))
             focal = c.execute("SELECT * FROM tweets WHERE id=?", (fid,)).fetchone()
             if not focal:
                 return self.send_json([])
+            if not can_view_tweet(c, me_id, focal):
+                return self.error(403, vm("protected"), 179)
             chain, seen, cur = [], set(), focal
-            while cur is not None and cur["in_reply_to_status_id"] and cur["in_reply_to_status_id"] not in seen:
+            while cur is not None and cur["in_reply_to_status_id"] \
+                    and cur["in_reply_to_status_id"] not in seen:
                 seen.add(cur["in_reply_to_status_id"])
                 cur = c.execute("SELECT * FROM tweets WHERE id=?",
                                 (cur["in_reply_to_status_id"],)).fetchone()
-                if cur is not None:
+                if cur is not None and can_view_tweet(c, me_id, cur):
                     chain.append(cur)
             chain.reverse()
-            replies = c.execute(
-                "SELECT t.* FROM tweets t JOIN users u ON u.id=t.user_id"
-                " WHERE t.in_reply_to_status_id=? AND COALESCE(u.banned,0)=0"
-                " ORDER BY t.id ASC LIMIT 100", (fid,)).fetchall()
-            rows = [r for r in chain + replies
-                    if not is_banned(c.execute("SELECT * FROM users WHERE id=?",
-                                               (r["user_id"],)).fetchone() or {})]
+            # all descendants recursively, chronological, newest kept
+            descendants, frontier, dseen = [], [fid], {fid}
+            while frontier:
+                _ph = ",".join("?" * len(frontier))
+                _kids = c.execute(
+                    "SELECT t.* FROM tweets t JOIN users u ON u.id=t.user_id"
+                    " WHERE t.in_reply_to_status_id IN (%s)"
+                    " AND COALESCE(u.banned,0)=0 ORDER BY t.id ASC" % _ph,
+                    frontier).fetchall()
+                frontier = []
+                for _k in _kids:
+                    if _k["id"] in dseen:
+                        continue
+                    dseen.add(_k["id"])
+                    frontier.append(_k["id"])
+                    if can_view_tweet(c, me_id, _k):
+                        descendants.append(_k)
+            descendants.sort(key=lambda t: t["id"])
+            _count = max(1, min(safe_int(p.get("count"), 100) or 100, 500))
+            rows = chain + descendants
+            if len(rows) > _count:
+                # keep ancestors + the newest replies
+                rows = chain + descendants[-max(0, _count - len(chain)):]
             return self.send_json([tweet_obj(c, r, me_id) for r in rows])
         if norm == "/conversation/suggestions/show":
             aid = safe_int(p.get("author_id"))
@@ -4076,11 +5537,23 @@ class Handler(BaseHTTPRequestHandler):
                 (aid,) if aid else ()).fetchall()
             return self.send_json(rich_timeline(c, rows, me_id))
         if norm.startswith("/statuses/related_results/") or norm == "/statuses/related_results/show":
-            return self.send_json([])
+            _tid = safe_int(p.get("id") or norm.rsplit("/", 1)[-1])
+            _t = c.execute("SELECT * FROM tweets WHERE id=?", (_tid,)).fetchone()
+            if not _t or not can_view_tweet(c, me_id, _t):
+                return self.send_json([])
+            _rows = [t for t in c.execute(
+                "SELECT * FROM tweets WHERE id<>? AND retweet_of=0"
+                " AND (user_id=? OR in_reply_to_status_id=?"
+                " OR in_reply_to_user_id=?) ORDER BY id DESC LIMIT 50",
+                (_tid, _t["user_id"], _tid, _t["user_id"])).fetchall()
+                if can_view_tweet(c, me_id, t)]
+            return self.send_json([tweet_obj(c, t, me_id) for t in _rows[:20]])
         if norm.startswith("/statuses/retweets/") or norm == "/statuses/retweets":
             _tid = safe_int(p.get("id") or norm.rsplit("/", 1)[-1])
-            rows = c.execute("SELECT * FROM tweets WHERE retweet_of=? ORDER BY id DESC LIMIT 100",
-                             (_tid,)).fetchall()
+            _count = max(1, min(safe_int(p.get("count"), 100) or 100, 200))
+            rows = [t for t in c.execute(
+                "SELECT * FROM tweets WHERE retweet_of=? ORDER BY id DESC LIMIT 400",
+                (_tid,)).fetchall() if can_view_tweet(c, me_id, t)][: _count]
             return self.send_json([tweet_obj(c, r, me_id) for r in rows])
         if norm == "/statuses/retweeters/ids":
             _tid = safe_int(p.get("id"))
@@ -4098,27 +5571,51 @@ class Handler(BaseHTTPRequestHandler):
         if norm.startswith("/beta/timelines/") or norm.startswith("/timelines/"):
             return self.send_json(rich_timeline(c, self.tweets_query(c, p), me_id))
         if norm == "/saved_searches/create":
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            q = (p.get("query") or "").strip()
+            if not q:
+                return self.error(403, vm("saved_empty"), 195)
+            _existing = c.execute(
+                "SELECT * FROM saved_searches WHERE user_id=? AND query=? COLLATE NOCASE",
+                (me_id, q)).fetchone()
+            if _existing:
+                return self.send_json({"id": _existing["id"],
+                                       "id_str": str(_existing["id"]),
+                                       "name": _existing["query"],
+                                       "query": _existing["query"],
+                                       "position": _col(_existing, "position", 0) or 0,
+                                       "created_at": tw_date(_existing["created_at"])})
+            _pos = c.execute("SELECT COALESCE(MAX(position),-1)+1 FROM saved_searches"
+                             " WHERE user_id=?", (me_id,)).fetchone()[0]
             sid = next_id(c, "saved_search", 3001)
-            q = p.get("query") or ""
-            if me:
-                c.execute("INSERT INTO saved_searches(id,user_id,query,created_at)"
-                          " VALUES(?,?,?,?)", (sid, me_id, q, int(time.time())))
-            return self.send_json({"id": sid, "id_str": str(sid), "name": q, "query": q,
-                                   "position": 0, "created_at": tw_date(int(time.time()))})
-        if norm.startswith("/saved_searches/destroy"):
-            sid = safe_int(p.get("id")) or safe_int(norm.rsplit("/", 1)[-1])
-            row = c.execute("SELECT * FROM saved_searches WHERE id=?", (sid,)).fetchone()
-            c.execute("DELETE FROM saved_searches WHERE id=?", (sid,))
-            return self.send_json({"id": sid, "id_str": str(sid),
-                                   "name": row["query"] if row else "",
-                                   "query": row["query"] if row else "", "position": 0,
+            c.execute("INSERT INTO saved_searches(id,user_id,query,created_at,position)"
+                      " VALUES(?,?,?,?,?)", (sid, me_id, q, int(time.time()), _pos))
+            return self.send_json({"id": sid, "id_str": str(sid), "name": q,
+                                   "query": q, "position": _pos,
                                    "created_at": tw_date(int(time.time()))})
+        if norm.startswith("/saved_searches/destroy"):
+            if not me:
+                return self.error(401, vm("auth"), 89)
+            sid = safe_int(p.get("id")) or safe_int(norm.rsplit("/", 1)[-1])
+            row = c.execute("SELECT * FROM saved_searches WHERE id=? AND user_id=?",
+                            (sid, me_id)).fetchone()
+            if not row:
+                return self.error(404, "Saved search not found", 34)
+            c.execute("DELETE FROM saved_searches WHERE id=? AND user_id=?",
+                      (sid, me_id))
+            return self.send_json({"id": sid, "id_str": str(sid),
+                                   "name": row["query"], "query": row["query"],
+                                   "position": _col(row, "position", 0) or 0,
+                                   "created_at": tw_date(row["created_at"])})
         if norm in ("/saved_searches/list",):
-            rows = c.execute("SELECT * FROM saved_searches WHERE user_id=?",
-                             (me_id,)).fetchall() if me else []
+            rows = c.execute("SELECT * FROM saved_searches WHERE user_id=?"
+                             " ORDER BY position, id", (me_id,)).fetchall() if me else []
             return self.send_json([{"id": r["id"], "id_str": str(r["id"]),
-                                    "name": r["query"], "query": r["query"], "position": 0,
-                                    "created_at": tw_date(r["created_at"])} for r in rows])
+                                    "name": r["query"], "query": r["query"],
+                                    "position": _col(r, "position", 0) or 0,
+                                    "created_at": tw_date(r["created_at"])}
+                                   for r in rows])
         if norm == "/help/languages":
             return self.send_json([{"code": "ar", "name": "Arabic", "status": "production"},
                                    {"code": "en", "name": "English", "status": "production"}])
@@ -4131,14 +5628,44 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"users": [], "matches": [], "num_users": 0, "count": 0})
         if norm in ("/graph/app/optout/status", "/graph/app/optout/update"):
             if norm.endswith("/update"):
-                c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('graph_optout',?)",
-                          (str(p.get("status") or "opted_out"),))
-            val = get_setting(c, "graph_optout") or "opted_out"
-            return self.send_json({"status": val, "opted_out": val != "opted_in"})
-        if norm.startswith("/device/") or "/push_destinations/" in norm \
-                or norm in ("/account/push_destinations/destroy",):
-            # no external push locally; success in a format the client reads, without registering a device
-            return self.send_json({"success": True, "status": "success"})
+                _val = str(p.get("status") or "opted_out")
+                if me:
+                    c.execute("UPDATE users SET graph_optout=? WHERE id=?",
+                              (_val, me_id))
+                else:
+                    c.execute("INSERT OR REPLACE INTO settings(k,v)"
+                              " VALUES('graph_optout',?)", (_val,))
+            if me:
+                _me2 = c.execute("SELECT graph_optout FROM users WHERE id=?",
+                                 (me_id,)).fetchone()
+                val = (_me2[0] if _me2 else "") or "opted_out"
+            else:
+                val = get_setting(c, "graph_optout") or "opted_out"
+            return self.send_json({"status": val,
+                                   "opted_out": val != "opted_in"})
+        if "/push_destinations" in norm or norm.startswith("/device/"):
+            if not me and "/push_destinations" in norm:
+                return self.error(401, vm("auth"), 89)
+            _stored = {}
+            if me:
+                _row = c.execute("SELECT notif_settings FROM users WHERE id=?",
+                                 (me_id,)).fetchone()
+                try:
+                    _stored = json.loads(_row[0] or "{}") if _row else {}
+                except Exception:
+                    _stored = {}
+            if self.command == "POST" and me:
+                for _k, _v in p.items():
+                    if _k.startswith("notif_") or _k in (
+                            "push_enabled", "mentions", "follows", "retweets",
+                            "favorites", "dms"):
+                        _stored[_k] = _v
+                c.execute("UPDATE users SET notif_settings=? WHERE id=?",
+                          (json.dumps(_stored), me_id))
+            _out = {"success": True, "status": "success",
+                    "push_destinations": [_stored] if _stored else []}
+            _out.update(_stored)
+            return self.send_json(_out)
         if "login_challenge" in norm or norm.endswith("/login_verification/challenge"):
             return self.send_bytes(
                 ("<html dir=ltr lang=en><meta charset=utf-8><title>Local login</title>"
@@ -4180,19 +5707,48 @@ class Handler(BaseHTTPRequestHandler):
         if norm == "/statuses/activity/summary":
             tid = safe_int(p.get("id"))
             _t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
-            fav = c.execute("SELECT COUNT(*) FROM favorites WHERE tweet_id=?", (tid,)).fetchone()[0] \
-                + (_t["admin_fav_base"] if _t and "admin_fav_base" in _t.keys() else 0)
-            rt = c.execute("SELECT COUNT(*) FROM tweets WHERE retweet_of=?", (tid,)).fetchone()[0] \
-                + (_t["admin_rt_base"] if _t and "admin_rt_base" in _t.keys() else 0)
-            return self.send_json({"favorite_count": fav, "retweet_count": rt,
-                                   "reply_count": c.execute(
-                                       "SELECT COUNT(*) FROM tweets WHERE in_reply_to_status_id=?",
-                                       (tid,)).fetchone()[0]})
+            if not _t or not can_view_tweet(c, me_id, _t):
+                return self.error(404, "No status found with that ID", 144)
+            _fav_users = [c.execute("SELECT * FROM users WHERE id=?", (r[0],)).fetchone()
+                          for r in c.execute(
+                              "SELECT user_id FROM favorites WHERE tweet_id=?"
+                              " ORDER BY COALESCE(created_at,0) DESC LIMIT 20",
+                              (tid,))]
+            _rt_users = [c.execute("SELECT * FROM users WHERE id=?", (r[0],)).fetchone()
+                         for r in c.execute(
+                             "SELECT user_id FROM tweets WHERE retweet_of=?"
+                             " ORDER BY id DESC LIMIT 20", (tid,))]
+            fav = c.execute("SELECT COUNT(*) FROM favorites WHERE tweet_id=?",
+                            (tid,)).fetchone()[0] + (_col(_t, "admin_fav_base", 0) or 0)
+            rt = c.execute("SELECT COUNT(*) FROM tweets WHERE retweet_of=?",
+                           (tid,)).fetchone()[0] + (_col(_t, "admin_rt_base", 0) or 0)
+            return self.send_json({
+                "favorite_count": fav, "favoriters_count": fav,
+                "retweet_count": rt, "retweeters_count": rt,
+                "favoriters": [user_obj(c, u, me_id) for u in _fav_users if u],
+                "retweeters": [user_obj(c, u, me_id) for u in _rt_users if u],
+                "reply_count": c.execute(
+                    "SELECT COUNT(*) FROM tweets WHERE in_reply_to_status_id=?",
+                    (tid,)).fetchone()[0]})
         if norm in ("/media/tags/delete", "/media/metadata/create"):
+            if not me:
+                return self.error(401, vm("auth"), 89)
             mid = safe_int(p.get("media_id"))
-            if norm.endswith("metadata/create") and mid:
+            _mr = c.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone() if mid else None
+            if norm.endswith("metadata/create"):
+                if not _mr:
+                    return self.error(404, "Media not found", 34)
+                if (_mr["owner_id"] or 0) not in (0, me_id):
+                    return self.error(403, vm("media_other"), 195)
+                _alt = p.get("alt_text") or ""
+                try:
+                    _parsed = json.loads(_alt)
+                    if isinstance(_parsed, dict):
+                        _alt = str(_parsed.get("text") or "")
+                except Exception:
+                    pass
                 c.execute("UPDATE media SET alt_text=? WHERE id=?",
-                          ((p.get("alt_text") or "")[:420], mid))
+                          (_alt[:420], mid))
             return self.send_json({"success": True, "media_id": mid,
                                    "media_id_string": str(mid)})
         if norm.startswith("/device/") or norm.startswith("/contacts/") \
@@ -4202,6 +5758,8 @@ class Handler(BaseHTTPRequestHandler):
             if norm.endswith("/list"):
                 return self.send_json({"users": [], "next_cursor": 0, "next_cursor_str": "0",
                                        "previous_cursor": 0, "previous_cursor_str": "0"})
+            if norm.startswith("/account/"):
+                return self.error(404, "Unknown account endpoint", 34)
             return self.send_json(user_obj(c, me, me_id) if me else {})
 
         # ---- anything else: log it and respond with empty success ----
