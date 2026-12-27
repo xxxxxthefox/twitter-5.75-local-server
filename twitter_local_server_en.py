@@ -8,7 +8,7 @@ Local Twitter server to revive the Twitter 5.75.0 (2015) on the same phone via T
   ⚠️ Do not use your real account password for any service.
 - Storage SQLite next to this file, and anonymous requests are logged in unknown_requests.log
 Running:  python twitter_local_server_en.py [--host 127.0.0.1] [--port 8765]
-Server version: v22 (appears in the startup banner and the /health; if you don't see v20 then you are
+Server version: v23 (appears in the startup banner and the /health; if you don't see v20 then you are
 running an old file or an old server still bound to the port 8765).
 From v5: No seed/welcome accounts at all; and on first run against an old database
 the four seed accounts and all their traces are deleted automatically, fully preserving
@@ -88,8 +88,17 @@ Media entities carry an empty display_url and zero-length indices at
 the end of the text, so the client renders only the user's own text
 while the photo still displays from media_url. Existing tweets with
 the glued link are cleaned on read.
+From v23: tweet-detail crash fix. The v22 empty display_url with
+indices [n,n] crashed the detail screen accessibility helper (fq:
+line-finding loop runs past the last line when start == text length),
+so entering a photo post exited the app. Media now uses the stock
+shape: text ends with the https://pic.local/<id> token, indices point
+at it, display_url is pic.local/<id>; the client's own strip logic
+removes it from both timeline and detail display, so the link stays
+invisible. conversation/show returns the reply array its parser
+expects; related/retweets fallbacks return correct types.
 """
-SERVER_VERSION = "v22"
+SERVER_VERSION = "v23"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -922,8 +931,9 @@ def tweet_obj(c, t, me_id=None):
         if _orig and _orig[0]:
             _clean_ids += [x for x in _orig[0].split(",") if x.strip()]
     clean_text = clean_media_text(t["text"], _clean_ids)
+    display_text, _token, _token_start = media_token_text(clean_text, media_ids[:4])
     obj = {
-        "id": t["id"], "id_str": str(t["id"]), "text": clean_text,
+        "id": t["id"], "id_str": str(t["id"]), "text": display_text,
         "created_at": tw_date(t["created_at"]),
         "source": '<a href="%s" rel="nofollow">Twitter Local</a>' % public_base(),
         "truncated": False,
@@ -951,7 +961,7 @@ def tweet_obj(c, t, me_id=None):
         if orig:
             obj["retweeted_status"] = tweet_obj(c, orig, me_id)
     if media_ids:
-        media = [media_entity(c, mid, clean_text) for mid in media_ids[:4]]
+        media = [media_entity(c, mid, display_text, _token, _token_start) for mid in media_ids[:4]]
         obj["entities"]["media"] = media
         obj["extended_entities"] = {"media": media}
     return obj
@@ -1154,13 +1164,25 @@ def clean_media_text(text, media_ids):
                 text = before + after
     return text
 
+def media_token_text(clean_text, media_ids):
+    """v23 stock shape: append one shared https://pic.local/<id> token.
+    The client strips a trailing media token from display in both
+    timeline (endsWith display_url) and detail (endsWith url), so the
+    link never shows; indices point at the token in UTF-16 units."""
+    if not media_ids:
+        return clean_text, None, None
+    token = "https://pic.local/%s" % media_ids[0]
+    text = (clean_text + " " + token) if clean_text else token
+    start = _utf16_len(text) - _utf16_len(token)
+    return text, token, start
+
 def media_indices(text):
     """Zero-length indices at the end of the text (UTF-16 units, as
     the client counts): nothing in the text is replaced or linked."""
     n = _utf16_len(text or "")
     return [n, n]
 
-def media_entity(c, mid, text=""):
+def media_entity(c, mid, text="", token=None, token_start=None):
     row = media_row(c, mid)
     if row:
         typ, ext, w, h = row["type"], row["ext"], row["w"] or 600, row["h"] or 400
@@ -1174,10 +1196,14 @@ def media_entity(c, mid, text=""):
         if w <= maxw:
             return {"w": w, "h": h, "resize": "fit"}
         return {"w": maxw, "h": max(1, int(h * maxw / w)), "resize": "fit"}
-    ent = {"id": safe_int(mid), "id_str": str(mid), "indices": media_indices(text),
+    if token is None:
+        token = "https://pic.local/%s" % mid
+        token_start = _utf16_len(text or "")
+    ent = {"id": safe_int(mid), "id_str": str(mid),
+           "indices": [token_start, token_start + _utf16_len(token)],
            "media_url": thumb, "media_url_https": thumb,
-           "url": file_url, "url_https": file_url,
-           "display_url": "", "expanded_url": file_url,
+           "url": token, "url_https": token,
+           "display_url": token.split("://", 1)[1], "expanded_url": file_url,
            "type": typ,
            "ext_alt_text": (row["alt_text"] if row and "alt_text" in row.keys() else "") or None,
            "sizes": {"thumb": {"w": 150, "h": max(1, int(150*h/w)) if w else 150, "resize": "crop"},
@@ -1646,15 +1672,16 @@ class Handler(BaseHTTPRequestHandler):
         conv = "%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"])))
         _dm_ids = [x for x in (d["media_ids"] or "").split(",") if x.strip()] \
             if "media_ids" in d.keys() and d["media_ids"] else []
-        _dm_text = clean_media_text(d["text"], _dm_ids)
+        _dm_clean = clean_media_text(d["text"], _dm_ids)
+        _dm_text, _dm_token, _dm_start = media_token_text(_dm_clean, _dm_ids)
         return {"message": {
             "id": str(d["id"]), "conversation_id": conv,
             "request_id": str(d["id"]), "affects_sort": True,
             "message_data": {"id": str(d["id"]), "time": str(d["created_at"] * 1000),
                              "sender_id": str(d["sender_id"]),
                              "recipient_id": str(d["recipient_id"]),
-                             "text": _dm_text, "entities": entities_for(_dm_text, c),
-                             "media": [media_entity(c, x, _dm_text) for x in _dm_ids]}}}
+                             "text": _dm_text, "entities": entities_for(_dm_clean, c),
+                             "media": [media_entity(c, x, _dm_text, _dm_token, _dm_start) for x in _dm_ids]}}}
 
     def dm_payload(self, c, me_id, rows):
         users, convs = {}, {}
@@ -3680,9 +3707,9 @@ class Handler(BaseHTTPRequestHandler):
             rows = c.execute("SELECT * FROM dms WHERE %s=? ORDER BY id DESC LIMIT 100" % col,
                              (me_id,)).fetchall()
             return self.send_json([{"id": d["id"], "id_str": str(d["id"]),
-                                    "text": clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []),
+                                    "text": media_token_text(clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []), [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else [])[0],
                                     "entities": entities_for(clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []), c),
-                                    "media": [media_entity(c, x, clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()])) for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() and d["media_ids"] else [],
+                                    "media": [media_entity(c, x, *([clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()])] + list(media_token_text(clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()]), [y for y in (d["media_ids"] or "").split(",") if y.strip()])[1:]))) for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() and d["media_ids"] else [],
                                     "created_at": tw_date(d["created_at"]),
                                     "sender_id": d["sender_id"], "recipient_id": d["recipient_id"],
                                     "sender": user_obj(c, c.execute(
@@ -4016,9 +4043,54 @@ class Handler(BaseHTTPRequestHandler):
                           (safe_int(p.get("id")),)).fetchone()
             return self.send_json({"translation": t["text"] if t else "",
                                    "translated_text": t["text"] if t else ""})
+        if norm == "/conversation/show":
+            # v23: detail parser (type 3) expects a bare array of statuses:
+            # ancestors of the focal post + its replies, chronological.
+            fid = safe_int(p.get("id") or p.get("root_tweet_id"))
+            focal = c.execute("SELECT * FROM tweets WHERE id=?", (fid,)).fetchone()
+            if not focal:
+                return self.send_json([])
+            chain, seen, cur = [], set(), focal
+            while cur is not None and cur["in_reply_to_status_id"] and cur["in_reply_to_status_id"] not in seen:
+                seen.add(cur["in_reply_to_status_id"])
+                cur = c.execute("SELECT * FROM tweets WHERE id=?",
+                                (cur["in_reply_to_status_id"],)).fetchone()
+                if cur is not None:
+                    chain.append(cur)
+            chain.reverse()
+            replies = c.execute(
+                "SELECT t.* FROM tweets t JOIN users u ON u.id=t.user_id"
+                " WHERE t.in_reply_to_status_id=? AND COALESCE(u.banned,0)=0"
+                " ORDER BY t.id ASC LIMIT 100", (fid,)).fetchall()
+            rows = [r for r in chain + replies
+                    if not is_banned(c.execute("SELECT * FROM users WHERE id=?",
+                                               (r["user_id"],)).fetchone() or {})]
+            return self.send_json([tweet_obj(c, r, me_id) for r in rows])
+        if norm == "/conversation/suggestions/show":
+            aid = safe_int(p.get("author_id"))
+            rows = c.execute(
+                "SELECT t.* FROM tweets t JOIN users u ON u.id=t.user_id"
+                " WHERE COALESCE(u.banned,0)=0 AND t.retweet_of=0"
+                + (" AND t.user_id=?" if aid else "")
+                + " ORDER BY t.id DESC LIMIT 20",
+                (aid,) if aid else ()).fetchall()
+            return self.send_json(rich_timeline(c, rows, me_id))
+        if norm.startswith("/statuses/related_results/") or norm == "/statuses/related_results/show":
+            return self.send_json([])
+        if norm.startswith("/statuses/retweets/") or norm == "/statuses/retweets":
+            _tid = safe_int(p.get("id") or norm.rsplit("/", 1)[-1])
+            rows = c.execute("SELECT * FROM tweets WHERE retweet_of=? ORDER BY id DESC LIMIT 100",
+                             (_tid,)).fetchall()
+            return self.send_json([tweet_obj(c, r, me_id) for r in rows])
+        if norm == "/statuses/retweeters/ids":
+            _tid = safe_int(p.get("id"))
+            ids = [r[0] for r in c.execute(
+                "SELECT user_id FROM tweets WHERE retweet_of=? ORDER BY id DESC LIMIT 100",
+                (_tid,)).fetchall()]
+            return self.send_json({"ids": ids, "next_cursor": 0, "next_cursor_str": "0",
+                                   "previous_cursor": 0, "previous_cursor_str": "0"})
         if norm.startswith("/moments/") or norm.startswith("/news/") \
                 or norm in ("/interests", "/suggestions",
-                            "/conversation/show", "/conversation/suggestions/show",
                             "/storystream/stories", "/stations/tweets"):
             return self.send_json(rich_timeline(c, self.tweets_query(c, p), me_id))
         if norm in ("/beta/timelines/list", "/timelines/custom/list"):
