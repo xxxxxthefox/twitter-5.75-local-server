@@ -8,7 +8,7 @@ Local Twitter server to revive the Twitter 5.75.0 (2015) on the same phone via T
   ⚠️ Do not use your real account password for any service.
 - Storage SQLite next to this file, and anonymous requests are logged in unknown_requests.log
 Running:  python twitter_local_server_en.py [--host 127.0.0.1] [--port 8765]
-Server version: v20 (appears in the startup banner and the /health; if you don't see v20 then you are
+Server version: v22 (appears in the startup banner and the /health; if you don't see v20 then you are
 running an old file or an old server still bound to the port 8765).
 From v5: No seed/welcome accounts at all; and on first run against an old database
 the four seed accounts and all their traces are deleted automatically, fully preserving
@@ -83,8 +83,13 @@ From v21: media display fix — the client appends size suffixes
 them and returned an empty response (logged as "?"), so photos never
 displayed. Suffixes are now accepted for media/avatar/banner and
 unknown media paths return a real 404.
+From v22: the pic.local media link no longer appears in post text.
+Media entities carry an empty display_url and zero-length indices at
+the end of the text, so the client renders only the user's own text
+while the photo still displays from media_url. Existing tweets with
+the glued link are cleaned on read.
 """
-SERVER_VERSION = "v21"
+SERVER_VERSION = "v22"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -905,8 +910,20 @@ def tweet_obj(c, t, me_id=None):
     reply_user = c.execute("SELECT screen_name FROM users WHERE id=?",
                            (t["in_reply_to_user_id"],)).fetchone() \
         if t["in_reply_to_user_id"] else None
+    media_ids = []
+    try:
+        media_ids = [x for x in (t["media_ids"] or "").split(",") if x.strip()]
+    except Exception:
+        pass
+    _clean_ids = list(media_ids)
+    if t["retweet_of"]:
+        _orig = c.execute("SELECT media_ids FROM tweets WHERE id=?",
+                          (t["retweet_of"],)).fetchone()
+        if _orig and _orig[0]:
+            _clean_ids += [x for x in _orig[0].split(",") if x.strip()]
+    clean_text = clean_media_text(t["text"], _clean_ids)
     obj = {
-        "id": t["id"], "id_str": str(t["id"]), "text": t["text"],
+        "id": t["id"], "id_str": str(t["id"]), "text": clean_text,
         "created_at": tw_date(t["created_at"]),
         "source": '<a href="%s" rel="nofollow">Twitter Local</a>' % public_base(),
         "truncated": False,
@@ -918,7 +935,7 @@ def tweet_obj(c, t, me_id=None):
         "user": user_obj(c, u, me_id) if u else {},
         "geo": None, "coordinates": None, "place": None, "contributors": None,
         "is_quote_status": False, "retweet_count": rt_count, "favorite_count": fav_count,
-        "entities": entities_for(t["text"], c), "favorited": favorited,
+        "entities": entities_for(clean_text, c), "favorited": favorited,
         "retweeted": retweeted, "possibly_sensitive": False, "lang": "ar",
     }
     if "quoted_status_id" in t.keys() and t["quoted_status_id"]:
@@ -933,13 +950,8 @@ def tweet_obj(c, t, me_id=None):
         orig = c.execute("SELECT * FROM tweets WHERE id=?", (t["retweet_of"],)).fetchone()
         if orig:
             obj["retweeted_status"] = tweet_obj(c, orig, me_id)
-    media_ids = []
-    try:
-        media_ids = [x for x in (t["media_ids"] or "").split(",") if x.strip()]
-    except Exception:
-        pass
     if media_ids:
-        media = [media_entity(c, mid) for mid in media_ids[:4]]
+        media = [media_entity(c, mid, clean_text) for mid in media_ids[:4]]
         obj["entities"]["media"] = media
         obj["extended_entities"] = {"media": media}
     return obj
@@ -1119,7 +1131,36 @@ def media_row(c, mid):
         return c.execute("SELECT * FROM media WHERE id=?", (safe_int(mid),)).fetchone()
     return None
 
-def media_entity(c, mid):
+
+def clean_media_text(text, media_ids):
+    """v22: post text shows only the user's own words. The client
+    replaces text[indices] with display_url (TweetEntities.a), so a
+    non-empty display_url with indices [0,0] glued pic.local/<id> to
+    the start of Arabic text. Heal stored text that already carries
+    the link token for an attached media id, on read only."""
+    text = text or ""
+    for mid in media_ids or []:
+        for token in ("https://pic.local/%s" % mid, "http://pic.local/%s" % mid,
+                      "pic.local/%s" % mid):
+            while token in text:
+                i = text.find(token)
+                before, after = text[:i], text[i + len(token):]
+                if before.endswith((" ", "\t")) and after.startswith((" ", "\t")):
+                    after = after[1:]
+                elif before.endswith((" ", "\t")) and not after:
+                    before = before[:-1]
+                elif after.startswith((" ", "\t")) and not before:
+                    after = after[1:]
+                text = before + after
+    return text
+
+def media_indices(text):
+    """Zero-length indices at the end of the text (UTF-16 units, as
+    the client counts): nothing in the text is replaced or linked."""
+    n = _utf16_len(text or "")
+    return [n, n]
+
+def media_entity(c, mid, text=""):
     row = media_row(c, mid)
     if row:
         typ, ext, w, h = row["type"], row["ext"], row["w"] or 600, row["h"] or 400
@@ -1133,10 +1174,10 @@ def media_entity(c, mid):
         if w <= maxw:
             return {"w": w, "h": h, "resize": "fit"}
         return {"w": maxw, "h": max(1, int(h * maxw / w)), "resize": "fit"}
-    ent = {"id": safe_int(mid), "id_str": str(mid), "indices": [0, 0],
+    ent = {"id": safe_int(mid), "id_str": str(mid), "indices": media_indices(text),
            "media_url": thumb, "media_url_https": thumb,
            "url": file_url, "url_https": file_url,
-           "display_url": "pic.local/%s" % mid, "expanded_url": file_url,
+           "display_url": "", "expanded_url": file_url,
            "type": typ,
            "ext_alt_text": (row["alt_text"] if row and "alt_text" in row.keys() else "") or None,
            "sizes": {"thumb": {"w": 150, "h": max(1, int(150*h/w)) if w else 150, "resize": "crop"},
@@ -1603,16 +1644,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def dm_entry(self, c, d):
         conv = "%d-%d" % tuple(sorted((d["sender_id"], d["recipient_id"])))
+        _dm_ids = [x for x in (d["media_ids"] or "").split(",") if x.strip()] \
+            if "media_ids" in d.keys() and d["media_ids"] else []
+        _dm_text = clean_media_text(d["text"], _dm_ids)
         return {"message": {
             "id": str(d["id"]), "conversation_id": conv,
             "request_id": str(d["id"]), "affects_sort": True,
             "message_data": {"id": str(d["id"]), "time": str(d["created_at"] * 1000),
                              "sender_id": str(d["sender_id"]),
                              "recipient_id": str(d["recipient_id"]),
-                             "text": d["text"], "entities": entities_for(d["text"], c),
-                             "media": [media_entity(c, x) for x in
-                                       (d["media_ids"] or "").split(",") if x.strip()]
-                             if "media_ids" in d.keys() and d["media_ids"] else []}}}
+                             "text": _dm_text, "entities": entities_for(_dm_text, c),
+                             "media": [media_entity(c, x, _dm_text) for x in _dm_ids]}}}
 
     def dm_payload(self, c, me_id, rows):
         users, convs = {}, {}
@@ -1985,7 +2027,7 @@ class Handler(BaseHTTPRequestHandler):
                         au = c.execute("SELECT screen_name FROM users WHERE id=?",
                                        (t["user_id"],)).fetchone()
                         c.execute("UPDATE tweets SET text=? WHERE retweet_of=?",
-                                  ("RT @%s: %s" % (au[0] if au else "local", new_text), tid))
+                                  ("RT @%s: %s" % (au[0] if au else "local", clean_media_text(new_text, [x for x in (t["media_ids"] or "").split(",") if x.strip()])), tid))
                         uid = t["user_id"]
                         done = "Tweet edited."
                     else:
@@ -3268,7 +3310,7 @@ class Handler(BaseHTTPRequestHandler):
             c.execute("INSERT INTO tweets(id,user_id,text,created_at,in_reply_to_status_id,"
                       "in_reply_to_user_id,media_ids,quoted_status_id)"
                       " VALUES(?,?,?,?,?,?,?,?)",
-                      (tid, me_id, text[:1000], int(time.time()), reply,
+                      (tid, me_id, clean_media_text(text, media_ids)[:1000], int(time.time()), reply,
                        reply_t[0] if reply_t else 0, ",".join(media_ids[:4]), quote))
             t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
             return self.send_json(tweet_obj(c, t, me_id))
@@ -3638,7 +3680,10 @@ class Handler(BaseHTTPRequestHandler):
             rows = c.execute("SELECT * FROM dms WHERE %s=? ORDER BY id DESC LIMIT 100" % col,
                              (me_id,)).fetchall()
             return self.send_json([{"id": d["id"], "id_str": str(d["id"]),
-                                    "text": d["text"], "created_at": tw_date(d["created_at"]),
+                                    "text": clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []),
+                                    "entities": entities_for(clean_media_text(d["text"], [x for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() else []), c),
+                                    "media": [media_entity(c, x, clean_media_text(d["text"], [y for y in (d["media_ids"] or "").split(",") if y.strip()])) for x in (d["media_ids"] or "").split(",") if x.strip()] if "media_ids" in d.keys() and d["media_ids"] else [],
+                                    "created_at": tw_date(d["created_at"]),
                                     "sender_id": d["sender_id"], "recipient_id": d["recipient_id"],
                                     "sender": user_obj(c, c.execute(
                                         "SELECT * FROM users WHERE id=?", (d["sender_id"],)).fetchone(), me_id),
@@ -3675,7 +3720,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 did = next_id(c, "dm", 900000000000000001)
                 c.execute("INSERT INTO dms(id,sender_id,recipient_id,text,created_at,media_ids)"
-                          " VALUES(?,?,?,?,?,?)", (did, me_id, rid, text[:1000],
+                          " VALUES(?,?,?,?,?,?)", (did, me_id, rid, clean_media_text(text, dm_media)[:1000],
                                                    int(time.time()), ",".join(dm_media[:4])))
                 rows.append(c.execute("SELECT * FROM dms WHERE id=?", (did,)).fetchone())
             if not rows:
@@ -3896,7 +3941,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = (p.get("status") or "").strip()
                 tid = next_id(c, "tweet", 700000000000000001)
                 c.execute("INSERT INTO tweets(id,user_id,text,created_at,media_ids)"
-                          " VALUES(?,?,?,?,?)", (tid, me_id, text[:1000],
+                          " VALUES(?,?,?,?,?)", (tid, me_id, clean_media_text(text, [str(mid)])[:1000],
                                                  int(time.time()), str(mid)))
                 t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
                 return self.send_json(tweet_obj(c, t, me_id))
