@@ -8,14 +8,14 @@ Local Twitter server to revive the Twitter 5.75.0 (2015) on the same phone via T
   ⚠️ Do not use your real account password for any service.
 - Storage SQLite next to this file, and anonymous requests are logged in unknown_requests.log
 Running:  python twitter_local_server_en.py [--host 127.0.0.1] [--port 8765]
-Server version: v18 (appears in the startup banner and the /health; if you don't see v18 then you are
+Server version: v20 (appears in the startup banner and the /health; if you don't see v20 then you are
 running an old file or an old server still bound to the port 8765).
 From v5: No seed/welcome accounts at all; and on first run against an old database
 the four seed accounts and all their traces are deleted automatically, fully preserving
 the user's account and content.
 From v6: One automatic backup (twitter75-backup.zip) next to the server
 file, containing everything (accounts/tweets/media/messages/lists/settings),
-and an Arabic admin panel in the browser at http://127.0.0.1:8765/admin (verification,
+and an English admin panel in the browser at http://127.0.0.1:8765/admin (verification,
 ban/unban, editing, deletion, backup/restore). Resetting the admin
 password: python twitter_local_server_en.py --reset-admin-password
 From v7: Implementing the actual login flow /auth/1/xauth_password.json (the empty generic response
@@ -70,8 +70,16 @@ From v18: /server-info carries an explicit app fingerprint (app=twitter75-local
 andapi=1) so the servers screen in the app can verify 4040015 that the URL is
 actually a local Twitter server, not any site that responds 200, andHEAD on /health
 and/server-info with no body. The rest of the behavior and security is as in v17 exactly.
+From v19: media/avatar/banner URLs follow the actual request host (local,
+Cloudflare tunnel, or hosting), chunked uploads validate segments/size/type,
+video streams with Range/206 without locking the server.
+From v20: photo/video publishing audit — bigger upload segments and gallery
+video import in the client config, INIT/FINALIZE/STATUS semantics, visible
+errors instead of silently dropping attached media, backup no longer blocks
+requests, HEIC/MOV/WebP/EXIF handling, admin registration checkbox shows the
+real state, list/DM/report fixes. Pairs with app 4040017.
 """
-SERVER_VERSION = "v19"
+SERVER_VERSION = "v20"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -117,7 +125,7 @@ HOST_LABEL = "127.0.0.1:8765"  # updated at startup to build image URLs
 # ---- v16: Permanent hosting mode (WSGI) ----
 HOSTED = os.environ.get("TW_HOSTED", "").strip().lower() in ("1", "true", "yes", "on")
 PUBLIC_BASE = os.environ.get("TW_PUBLIC_BASE_URL", "").rstrip("/")
-MAX_BODY = int(os.environ.get("TW_MAX_BODY_MB", "15" if HOSTED else "25")) * 1024 * 1024
+MAX_BODY = int(os.environ.get("TW_MAX_BODY_MB", "32" if HOSTED else "32")) * 1024 * 1024
 MAX_STORAGE = int(os.environ.get("TW_MAX_STORAGE_MB", "400")) * 1024 * 1024
 _RATE = {}
 _RATE_LOCK = threading.Lock()
@@ -219,12 +227,16 @@ def like_contains(q):
     text are ordinary characters, not wildcards. Used with ESCAPE in the query. Without it, searching «%» would return
     all tweets, and searching «_» would match any character (and usernames containing _ in the first place)."""
     return "%" + (q or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+_DATA_BYTES_CACHE = [0, 0]
 def data_dir_bytes():
+    if time.time() - _DATA_BYTES_CACHE[0] < 30:
+        return _DATA_BYTES_CACHE[1]
     total = 0
     for root, _dirs, files in os.walk(DATA_DIR):
         for fn in files:
             try: total += os.path.getsize(os.path.join(root, fn))
             except OSError: pass
+    _DATA_BYTES_CACHE[0] = time.time(); _DATA_BYTES_CACHE[1] = total
     return total
 
 MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
@@ -453,7 +465,7 @@ def _data_files():
     out = []
     try:
         for fn in sorted(os.listdir(DATA_DIR)):
-            if re.match(r"^(media_\d+\.\w+|avatar_\d+\.img|banner_\d+\.img)$", fn):
+            if re.match(r"^(media_\d+\.(jpg|png|gif|mp4|webp|heic|mov|bin|img)|avatar_\d+\.img|banner_\d+\.img)$", fn):
                 out.append(fn)
     except Exception:
         pass
@@ -508,15 +520,20 @@ def write_backup_file():
           flush=True)
     return None
 
+_BACKUP_LOCK = threading.Lock()
 def schedule_backup():
     """After any change: a backup after two seconds, coalesced if changes keep coming."""
     def run():
-        with LOCK:
+        # v20: never hold the global request LOCK while zipping every media
+        # file; on a phone that stalled uploads/timeline for the whole backup.
+        # The sqlite snapshot API is consistent on its own and media files are
+        # replaced atomically, so a private backup lock is enough.
+        with _BACKUP_LOCK:
             write_backup_file()
     old = _backup_timer[0]
     if old:
         old.cancel()
-    t = threading.Timer(2.0, run)
+    t = threading.Timer(10.0, run)
     t.daemon = True
     _backup_timer[0] = t
     t.start()
@@ -720,7 +737,7 @@ def delete_user_cascade(c, uid):
     media_ids = [r[0] for r in c.execute("SELECT id FROM media WHERE owner_id=?", (uid,))]
     c.execute("DELETE FROM media WHERE owner_id=?", (uid,))
     for mid in media_ids:
-        for e in ("jpg", "png", "gif", "mp4", "webp", "bin", "img"):
+        for e in ("jpg", "png", "gif", "mp4", "webp", "heic", "mov", "bin", "img"):
             try:
                 os.remove(os.path.join(DATA_DIR, "media_%d.%s" % (mid, e)))
             except Exception:
@@ -851,10 +868,13 @@ def safe_int(v, default=0):
         except Exception:
             return default
 
+def _utf16_len(s):
+    return len(s.encode("utf-16-le")) // 2
+
 def entities_for(text, c=None):
     hashtags, mentions = [], []
     for m in re.finditer(r"#([^\s#]+)", text):
-        hashtags.append({"text": m.group(1), "indices": [m.start(), m.end()]})
+        hashtags.append({"text": m.group(1), "indices": [_utf16_len(text[:m.start()]), _utf16_len(text[:m.end()])]})
     for m in re.finditer(r"@([A-Za-z0-9_]{1,30})", text):
         mu = c.execute("SELECT id,name FROM users WHERE screen_name=? COLLATE NOCASE",
                        (m.group(1),)).fetchone() if c else None
@@ -862,7 +882,7 @@ def entities_for(text, c=None):
                          "name": mu["name"] if mu else m.group(1),
                          "id": mu["id"] if mu else 0,
                          "id_str": str(mu["id"]) if mu else "0",
-                         "indices": [m.start(), m.end()]})
+                         "indices": [_utf16_len(text[:m.start()]), _utf16_len(text[:m.end()])]})
     return {"hashtags": hashtags, "symbols": [], "user_mentions": mentions, "urls": []}
 
 def tweet_obj(c, t, me_id=None):
@@ -1005,7 +1025,28 @@ def sniff_media(data):
                 i += 2; continue
             seg = struct.unpack(">H", data[i+2:i+4])[0]
             i += 2 + seg
+        # EXIF orientation 5-8 means the stored pixels are rotated; report
+        # display dimensions so the client reserves the right aspect box.
+        try:
+            ex = data.find(b"Exif\x00\x00")
+            if 0 <= ex < 65536:
+                tiff = ex + 6
+                endian = "<" if data[tiff:tiff+2] == b"II" else ">"
+                ifd = tiff + struct.unpack(endian + "I", data[tiff+4:tiff+8])[0]
+                count = struct.unpack(endian + "H", data[ifd:ifd+2])[0]
+                for n in range(min(count, 64)):
+                    ent = ifd + 2 + n * 12
+                    if struct.unpack(endian + "H", data[ent:ent+2])[0] == 0x0112:
+                        orient = struct.unpack(endian + "H", data[ent+8:ent+10])[0]
+                        if orient in (5, 6, 7, 8) and w and h:
+                            w, h = h, w
+                        break
+        except Exception:
+            pass
         return ("photo", "image/jpeg", "jpg", w, h, 0)
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
+            b"heic", b"heix", b"hevc", b"mif1", b"mif2", b"msf1", b"heim", b"heis"):
+        return ("photo", "image/heic", "heic", 0, 0, 0)
     if len(data) >= 8 and data[4:8] == b"ftyp":
         w = h = dur = 0
         mv = data.find(b"mvhd")
@@ -1028,9 +1069,25 @@ def sniff_media(data):
                     w, h = ww >> 16, hh >> 16
                     break
             tk = data.find(b"tkhd", tk+4)
+        if data[8:12] == b"qt  ":
+            return ("video", "video/quicktime", "mov", w, h, dur)
         return ("video", "video/mp4", "mp4", w, h, dur)
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ("photo", "image/webp", "webp", 0, 0, 0)
+        w = h = 0
+        try:
+            if data[12:16] == b"VP8X" and len(data) >= 30:
+                w = int.from_bytes(data[24:27], "little") + 1
+                h = int.from_bytes(data[27:30], "little") + 1
+            elif data[12:16] == b"VP8 " and len(data) >= 30:
+                w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+                h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            elif data[12:16] == b"VP8L" and len(data) >= 25:
+                bits = int.from_bytes(data[21:25], "little")
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+        except Exception:
+            w = h = 0
+        return ("photo", "image/webp", "webp", w, h, 0)
     return ("photo", "application/octet-stream", "bin", 0, 0, 0)
 
 def media_file_path(mid, ext=None):
@@ -1303,7 +1360,8 @@ class Handler(BaseHTTPRequestHandler):
                 q.setdefault(k, v[0])
         elif raw and "application/json" in ctype:
             try:
-                for k, v in json.loads(raw.decode("utf-8", "ignore")).items():
+                _parsed_json = json.loads(raw.decode("utf-8", "ignore"))
+                for k, v in (_parsed_json.items() if isinstance(_parsed_json, dict) else []):
                     q.setdefault(k, str(v))
             except Exception:
                 pass
@@ -1401,7 +1459,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.auth_state(c, p)[0]
 
     def log_unknown(self, method, path, p):
-        safe = {k: ("<redacted>" if "password" in k.lower() else v) for k, v in p.items()}
+        safe = {k: ("<redacted>" if any(s in k.lower() for s in
+                    ("password", "token", "secret", "email", "phone")) else v)
+                for k, v in p.items()}
         try:
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write("%s %s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -2401,7 +2461,7 @@ class Handler(BaseHTTPRequestHandler):
                              "in the app. Empty = the default, and the two environment variables "
                              "TW_SERVER_NAME/TW_SERVER_DESCRIPTION if set, "
                              "take precedence over these two fields."),
-                       chk("registration_open"), chk("posting_open"),
+                       chk("registration_open", registration_open(c)), chk("posting_open"),
                        chk("media_open"), chk("maintenance_mode", False),
                        esc(get_setting(c, "maintenance_msg") or "", quote=True),
                        cfg_int(c, "max_tweet_len", 0),
@@ -2427,7 +2487,15 @@ class Handler(BaseHTTPRequestHandler):
             # Checking the servers screen is inherently frequent: a generous separate limit that does not consume
             # the quota for other requests and is not throttled by it (120/minute per IP).
             limit, window, bucket = 120, 60, "server-info"
-        elif path.startswith("/admin") or path in ("/auth/1/xauth_password.json", "/oauth/access_token"):
+        elif path.startswith("/media/") or path.startswith("/img/") or \
+                path.endswith("/media/upload.json"):
+            # v20: one photo is dozens of APPEND requests and every timeline
+            # image is a GET; counting those in the general bucket could 429
+            # mid-upload and lose the whole photo. Generous separate bucket.
+            limit, window, bucket = 6000, 60, "media"
+        elif path.startswith("/admin"):
+            limit, window, bucket = 240, 300, "admin"
+        elif path in ("/auth/1/xauth_password.json", "/oauth/access_token"):
             limit, window, bucket = 30, 300, "auth"
         elif "account/create" in path or "signup" in path:
             limit, window, bucket = 10, 3600, "signup"
@@ -2930,7 +2998,7 @@ class Handler(BaseHTTPRequestHandler):
             if not data:
                 return self.error(403, "No image data received", 195)
             _typ, _ctype, _ext, _w, _h, _dur = sniff_media(data)
-            if _typ != "photo" or _ctype not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+            if _typ not in ("photo", "animated_gif") or _ctype not in ("image/jpeg", "image/png", "image/webp", "image/gif", "image/heic"):
                 return self.error(403, "Unsupported image data", 195)
             with open(os.path.join(DATA_DIR, "%s_%d.img" % (kind, me_id)), "wb") as f:
                 f.write(data)
@@ -3019,7 +3087,6 @@ class Handler(BaseHTTPRequestHandler):
                     "search_features_tap_ahead_enabled",
                     "search_features_reverse_bolding_enabled",
                     "lollipop_transitions_enabled",
-                    "video_compose_import_enabled",
                     "dm_group_avatar_enabled", "dm_rounded_ui_enabled",
                     "android_media_profile_tab_show_videos",
                     "explore_timeline_middle_tab_enabled",
@@ -3055,12 +3122,21 @@ class Handler(BaseHTTPRequestHandler):
                     "custom_timelines_list_entry_point_enabled",
                     "custom_timelines_update_enabled")},
                     android_moments_holdback_3670={"value": "unassigned"},
-                    ip_android_avatar_picker_v1_3233={"value": "unassigned"}),
+                    ip_android_avatar_picker_v1_3233={"value": "unassigned"},
+                    # v20: real upload tuning. The embedded defaults make a
+                    # photo upload in 51200-byte segments (dozens of requests
+                    # through a tunnel, any one failing loses the photo) and
+                    # forbid importing a video from the gallery at all.
+                    video_compose_import_enabled={"value": True},
+                    photos_segmented_upload_maximum_segment_size={"value": 1048576},
+                    videos_segmented_upload_segment_size_wifi={"value": 1048576},
+                    videos_segmented_upload_segment_size_cellular={"value": 524288},
+                    videos_segmented_upload_maximum_retry_per_request={"value": 5}),
                 "reserved_usernames": []})
         if norm == "/help/configuration":
             return self.send_json({
                 "characters_reserved_per_media": 23, "max_media_per_upload": 4,
-                "non_username_paths": [], "photo_size_limit": 3145728,
+                "non_username_paths": [], "photo_size_limit": 10485760,
                 "photo_sizes": {k: {"h": v, "w": v, "resize": "fit"} for k, v in
                                 [("thumb", 150), ("small", 340), ("medium", 600), ("large", 1024)]},
                 "short_url_length": 23, "short_url_length_https": 23})
@@ -3096,7 +3172,7 @@ class Handler(BaseHTTPRequestHandler):
                     "/activity/about_me", "/activity/by_friends",
                     "/beta/timelines/timeline", "/timelines/custom"):
             if norm == "/timeline/user":
-                target = self.find_user(c, p) or me
+                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
                 tweets = self.tweets_query(c, p, "AND user_id=?",
                                            (target["id"],)) if target else []
             elif norm.startswith("/activity"):
@@ -3119,24 +3195,37 @@ class Handler(BaseHTTPRequestHandler):
             if norm == "/statuses/mentions_timeline":
                 tweets = self.tweets_query(c, p, "AND text LIKE ? ESCAPE '\\'",
                                            (like_contains("@" + me["screen_name"]),)) if me else []
+            elif norm == "/statuses/retweets_of_me":
+                tweets = c.execute(
+                    "SELECT t.* FROM tweets t JOIN tweets o ON t.retweet_of=o.id"
+                    " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
+                    " WHERE o.user_id=? ORDER BY t.id DESC LIMIT 100",
+                    (me_id,)).fetchall() if me else []
             elif norm in ("/statuses/user_timeline", "/statuses/media_timeline"):
-                target = self.find_user(c, p) or me
+                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
                 extra = " AND media_ids<>''" if norm.endswith("media_timeline") else ""
                 tweets = self.tweets_query(c, p, "AND user_id=?" + extra,
                                            (target["id"],)) if target else []
             elif norm == "/favorites/list":
-                target = self.find_user(c, p) or me
+                target = self.find_user(c, p) or (None if (p.get("user_id") or p.get("screen_name")) else me)
                 tweets = c.execute(
                     "SELECT t.* FROM tweets t JOIN favorites f ON f.tweet_id=t.id"
                     " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
                     " WHERE f.user_id=? ORDER BY t.id DESC LIMIT 100",
                     (target["id"],)).fetchall() if target else []
-            elif norm == "/lists/statuses" and safe_int(p.get("list_id")):
+            elif norm == "/lists/statuses":
+                _lid = safe_int(p.get("list_id"))
+                if not _lid and p.get("slug"):
+                    _owner = self.find_user(c, {"screen_name": p.get("owner_screen_name") or "",
+                                                "user_id": p.get("owner_id") or ""})
+                    _row = c.execute("SELECT id FROM lists WHERE slug=? AND owner_id=?",
+                                     (p["slug"], _owner["id"])).fetchone() if _owner else None
+                    _lid = _row[0] if _row else 0
                 tweets = c.execute(
                     "SELECT t.* FROM tweets t JOIN list_members m ON m.user_id=t.user_id"
                     " JOIN users au ON au.id=t.user_id AND COALESCE(au.banned,0)=0"
                     " WHERE m.list_id=? ORDER BY t.id DESC LIMIT 100",
-                    (safe_int(p["list_id"]),)).fetchall()
+                    (_lid,)).fetchall() if _lid else []
             else:
                 tweets = self.tweets_query(c, p)
             return self.send_json([tweet_obj(c, t, me_id) for t in tweets])
@@ -3147,13 +3236,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(401, "Could not authenticate you", 89)
             text = (p.get("status") or "").strip()
             media_ids = []
-            for x in re.findall(r"\d+", p.get("media_ids") or ""):
+            _requested_media = re.findall(r"\d+", p.get("media_ids") or "")
+            for x in _requested_media:
                 _mr = media_row(c, x)
                 # only my completed media (or old media with no owner owner=0 From
                 # but an existing file); do not attach another account's media by its ID.
                 if _mr is not None and _mr["finalized"] \
-                        and (_mr["owner_id"] or 0) in (0, me_id):
+                        and (_mr["owner_id"] or 0) in (0, me_id) \
+                        and x not in media_ids:
                     media_ids.append(x)
+            if _requested_media and not media_ids:
+                # v20: never silently post text-only (or "missing text") when
+                # the user attached a photo that did not finish uploading.
+                return self.error(403, "The attached media did not finish "
+                                  "uploading. Check the connection and try "
+                                  "posting the photo/video again.", 195)
             gate = posting_gate(c, text, media=bool(media_ids), me=me)
             if gate:
                 return self.error(gate[0], gate[1], gate[2])
@@ -3170,7 +3267,11 @@ class Handler(BaseHTTPRequestHandler):
                        reply_t[0] if reply_t else 0, ",".join(media_ids[:4]), quote))
             t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
             return self.send_json(tweet_obj(c, t, me_id))
-        m = re.match(r"^/statuses/(destroy|retweet|unretweet)/(\d+)$", norm)
+        m = re.match(r"^/statuses/(destroy|retweet|unretweet)/(\d+)$", norm) or \
+            (re.match(r"^/statuses/(unretweet)$", norm) if safe_int(p.get("id")) else None) or \
+            (re.match(r"^/statuses/(unretweet)$", norm) if safe_int(p.get("id")) else None) or \
+            (re.match(r"^/statuses/(unretweet)$", norm) if safe_int(p.get("id")) else None) or \
+            (re.match(r"^/statuses/(unretweet)$", norm) if safe_int(p.get("id")) else None)
         if m or norm in ("/statuses/destroy", "/statuses/retweet"):
             tid = int(m.group(2)) if m else safe_int(p.get("id"))
             action = m.group(1) if m else norm.split("/")[-1]
@@ -3179,6 +3280,18 @@ class Handler(BaseHTTPRequestHandler):
             t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
             if not t:
                 return self.error(404, "No status found with that ID", 144)
+            if action == "destroy" and t["user_id"] == me_id:
+                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
+                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
+            if action == "destroy" and t["user_id"] == me_id:
+                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
+                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
+            if action == "destroy" and t["user_id"] == me_id:
+                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
+                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
+            if action == "destroy" and t["user_id"] == me_id:
+                c.execute("DELETE FROM tweets WHERE retweet_of=?", (tid,))
+                c.execute("UPDATE users SET pinned_tweet_id=0 WHERE pinned_tweet_id=?", (tid,))
             if action == "destroy" and t["user_id"] != me_id:
                 # used to respond 200 with fake success while the tweet remained
                 return self.error(403, "You cannot delete another user's status", 179)
@@ -3472,6 +3585,8 @@ class Handler(BaseHTTPRequestHandler):
             lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone()
             if not lst:
                 return self.error(404, "List not found", 34)
+            if norm in ("/lists/update", "/lists/destroy") and (not me or lst["owner_id"] != me_id):
+                return self.error(403, "You can only change your own lists.", 34)
             if norm == "/lists/destroy" and me and lst["owner_id"] == me_id:
                 c.execute("DELETE FROM lists WHERE id=?", (lid,))
                 c.execute("DELETE FROM list_members WHERE list_id=?", (lid,))
@@ -3490,8 +3605,15 @@ class Handler(BaseHTTPRequestHandler):
             lid = safe_int(p.get("list_id"))
             target = self.find_user(c, p)
             table = "list_subscribers" if "/subscribers" in norm else "list_members"
-            # subscribe/unsubscribe: the actor is me unless a user is explicitly specified
-            actor = target if (p.get("user_id") or p.get("screen_name")) else me
+            # v20: members are changed by the list owner only; subscribing is
+            # always for myself. The named user is the member being added.
+            _lst = c.execute("SELECT * FROM lists WHERE id=?", (lid,)).fetchone() if lid else None
+            if norm.endswith(("/create", "/destroy")):
+                if not me:
+                    return self.error(401, "Could not authenticate you", 89)
+                if table == "list_members" and (not _lst or _lst["owner_id"] != me_id):
+                    return self.error(403, "You can only change members of your own lists.", 34)
+            actor = target if table == "list_members" else me
             if norm.endswith("/create") and actor and lid:
                 c.execute("INSERT OR IGNORE INTO %s(list_id,user_id) VALUES(?,?)" % table, (lid, actor["id"]))
             if norm.endswith("/destroy") and actor and lid:
@@ -3530,11 +3652,15 @@ class Handler(BaseHTTPRequestHandler):
                 t = self.find_user(c, p)
                 recipients = [t["id"]] if t else []
             dm_media = []
-            for x in re.findall(r"\d+", p.get("media_ids") or ""):
+            _dm_requested = re.findall(r"\d+", p.get("media_ids") or "")
+            for x in _dm_requested:
                 _mr = media_row(c, x)
                 if _mr is not None and _mr["finalized"] \
-                        and (_mr["owner_id"] or 0) in (0, me_id):
+                        and (_mr["owner_id"] or 0) in (0, me_id) and x not in dm_media:
                     dm_media.append(x)
+            if _dm_requested and not dm_media:
+                return self.error(403, "The attached media did not finish "
+                                  "uploading. Try sending the photo/video again.", 195)
             if (not text and not dm_media) or not recipients:
                 return self.error(403, "Missing text or recipient", 32)
             rows = []
@@ -3547,6 +3673,8 @@ class Handler(BaseHTTPRequestHandler):
                           " VALUES(?,?,?,?,?,?)", (did, me_id, rid, text[:1000],
                                                    int(time.time()), ",".join(dm_media[:4])))
                 rows.append(c.execute("SELECT * FROM dms WHERE id=?", (did,)).fetchone())
+            if not rows:
+                return self.error(403, "Recipient not found on this server.", 34)
             return self.send_json(self.dm_payload(c, me_id, rows))
         if norm in ("/dm/user_inbox", "/dm/user_updates"):
             if not me:
@@ -3621,6 +3749,7 @@ class Handler(BaseHTTPRequestHandler):
                     if _idx and _idx != list(range(len(_idx))):
                         return None
                 data = b""
+                tail = b""
                 assembled = 0
                 tmp_path = os.path.join(DATA_DIR, "media_%d.uploading" % mid)
                 if os.path.isdir(seg_dir):
@@ -3635,13 +3764,10 @@ class Handler(BaseHTTPRequestHandler):
                                     out.write(block); assembled += len(block)
                                     if len(data) < 1048576:
                                         data += block[:1048576-len(data)]
+                                    # camera MP4s keep moov/tkhd at the end
+                                    tail = (tail + block)[-2097152:]
                 if assembled:
-                    _expected = c.execute("SELECT size FROM media WHERE id=?", (mid,)).fetchone()
-                    if _expected and _expected[0] and assembled != _expected[0]:
-                        try: os.remove(tmp_path)
-                        except OSError: pass
-                        return None
-                    typ, ctype, ext, w, h, dur = sniff_media(data)
+                    typ, ctype, ext, w, h, dur = sniff_media(data + tail)
                     if ctype == "application/octet-stream":
                         try: os.remove(tmp_path)
                         except OSError: pass
@@ -3685,8 +3811,10 @@ class Handler(BaseHTTPRequestHandler):
                            "mp4" if typ == "video" else "jpg",
                            safe_int(self.headers.get("X-TotalBytes")
                                     or p.get("total_bytes")), int(time.time())))
+                # v20: the real upload API answers INIT with 202 Accepted;
+                # this client treats anything else as a failed upload.
                 return self.send_json({"media_id": mid, "media_id_string": str(mid),
-                                       "expires_after_secs": 86400})
+                                       "expires_after_secs": 86400}, 202)
             if phase == "APPEND":
                 mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
                 _own = c.execute("SELECT owner_id FROM media WHERE id=?",
@@ -3700,12 +3828,38 @@ class Handler(BaseHTTPRequestHandler):
                     return self.error(400, "Missing media segment data", 32)
                 if _own is None:
                     return self.error(404, "Media upload not found", 34)
+                _fin = c.execute("SELECT finalized FROM media WHERE id=?", (mid,)).fetchone()
+                if _fin and _fin[0]:
+                    return self.error(403, "Media already finalized", 32)
                 seg_dir = os.path.join(DATA_DIR, "media_%d.segs" % mid)
+                _existing = 0
+                if os.path.isdir(seg_dir):
+                    _existing = sum(os.path.getsize(os.path.join(seg_dir, _f))
+                                    for _f in os.listdir(seg_dir)
+                                    if _f != "%06d" % seg)
+                if _existing + len(data) > int(os.environ.get("TW_MAX_MEDIA_MB", "100")) * 1024 * 1024:
+                    return self.error(413, "Media file too large", 32)
                 os.makedirs(seg_dir, exist_ok=True)
                 with open(os.path.join(seg_dir, "%06d" % seg), "wb") as f:
                     f.write(data)
-                return self.send_json({})
-            if phase in ("FINALIZE", "STATUS"):
+                # APPEND answers 204 No Content in the real upload API.
+                self._status = 204
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if phase == "STATUS":
+                mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
+                _row = media_row(c, mid) if mid else None
+                if _row is not None and _row["finalized"]:
+                    return self.send_json({"media_id": mid, "media_id_string": str(mid),
+                                           "processing_info": {"state": "succeeded",
+                                                               "progress_percent": 100}})
+                return self.send_json({"media_id": mid, "media_id_string": str(mid),
+                                       "processing_info": {"state": "pending",
+                                                           "progress_percent": 50,
+                                                           "check_after_secs": 1}})
+            if phase == "FINALIZE":
                 mid = safe_int(self.headers.get("X-MediaId") or p.get("media_id"))
                 _own = c.execute("SELECT owner_id FROM media WHERE id=?",
                                  (mid,)).fetchone()
@@ -3714,7 +3868,8 @@ class Handler(BaseHTTPRequestHandler):
                 _resp = finalize_media(mid)
                 if _resp is None:
                     return self.error(400, "Incomplete or unsupported media upload", 32)
-                return self.send_json(_resp)
+                # FINALIZE answers 201 Created in the real upload API.
+                return self.send_json(_resp, 201)
             # simple upload: a file part media or media_data base64
             mid = next_id(c, "media", 800000000000000001)
             data = self._multipart_file("media") or self._multipart_file()
@@ -3740,9 +3895,17 @@ class Handler(BaseHTTPRequestHandler):
                                                  int(time.time()), str(mid)))
                 t = c.execute("SELECT * FROM tweets WHERE id=?", (tid,)).fetchone()
                 return self.send_json(tweet_obj(c, t, me_id))
-            return self.send_json(resp)
+            # Non-segmented upload uses the same client parser as INIT:
+            # 200 makes it parse guest_token and lose the media id;
+            # 202 Accepted is the only status that yields media_id_string.
+            return self.send_json(resp, 202)
+        if norm in ("/users/report_spam", "/statuses/report_spam"):
+            # v20: reporting is a local no-op acknowledgement; it used to
+            # silently mute the reported account.
+            target = self.find_user(c, p)
+            return self.send_json(user_obj(c, target, me_id) if target else {})
         if norm in ("/blocks/create", "/blocks/destroy", "/mutes/users/create",
-                    "/mutes/users/destroy", "/users/report_spam", "/statuses/report_spam"):
+                    "/mutes/users/destroy"):
             target = self.find_user(c, p)
             if me and target:
                 table = "blocks" if norm.startswith("/blocks") else "mutes"
