@@ -78,8 +78,13 @@ video import in the client config, INIT/FINALIZE/STATUS semantics, visible
 errors instead of silently dropping attached media, backup no longer blocks
 requests, HEIC/MOV/WebP/EXIF handling, admin registration checkbox shows the
 real state, list/DM/report fixes. Pairs with app 4040017.
+From v21: media display fix — the client appends size suffixes
+(:thumb/:small/:medium/:large/:orig) to media URLs; v20 did not match
+them and returned an empty response (logged as "?"), so photos never
+displayed. Suffixes are now accepted for media/avatar/banner and
+unknown media paths return a real 404.
 """
-SERVER_VERSION = "v20"
+SERVER_VERSION = "v21"
 import argparse, hashlib, hmac, html, io, json, os, re, secrets, shutil
 import sqlite3, struct, sys, threading, time, zipfile, zlib
 from contextvars import ContextVar
@@ -2516,7 +2521,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_public_media(self, path):
         # Served without the global route lock: one slow public video
         # download must not block login, timeline, or uploads.
-        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini))?\.(?:png|jpg|jpeg|gif)(?:/.*)?$", path)
+        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini))?(?:/.*)?$", path)
         if m:
             uid = int(m.group(2)); saved = os.path.join(DATA_DIR, "%s_%d.img" % (m.group(1), uid))
             with db() as _c:
@@ -2527,7 +2532,7 @@ class Handler(BaseHTTPRequestHandler):
                     head = f.read(262144)
                 return self.send_file(saved, sniff_media(head)[1], {"Cache-Control": "no-cache"})
             return self.send_bytes(make_png(uid, 600, 200) if m.group(1) == "banner" else make_png(uid), "image/png")
-        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(/thumb)?$", path)
+        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb)?$", path)
         if m:
             mid = m.group(1)
             if m.group(3):
@@ -2538,7 +2543,7 @@ class Handler(BaseHTTPRequestHandler):
                     head = f.read(262144)
                 return self.send_file(fp, sniff_media(head)[1], {"Cache-Control": "public, max-age=31536000, immutable"})
             return self.error(404, "Media not found", 34)
-        return None
+        return self.error(404, "Media not found", 34)
 
     def handle_req(self):
         parsed = urlparse(self.path)
@@ -2699,7 +2704,7 @@ class Handler(BaseHTTPRequestHandler):
                  "<h2>%s</h2><p>%s</p><p><a href=/admin>Admin panel</a></p></html>"
                  % (html.escape(title), html.escape(title), html.escape(body))).encode("utf-8"),
                 "text/html; charset=utf-8")
-        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini))?\.(?:png|jpg|jpeg|gif)(?:/.*)?$", path)
+        m = re.match(r"^/img/(avatar|banner)/(\d+)(?:_v\d+)?(?:_(?:normal|bigger|mini|reasonably_small))?\.(?:png|jpg|jpeg|gif)(?::(?:thumb|small|medium|large|orig|normal|bigger|mini))?(?:/.*)?$", path)
         if m:
             uid = int(m.group(2))
             if not c.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
@@ -2713,7 +2718,7 @@ class Handler(BaseHTTPRequestHandler):
             if m.group(1) == "banner":
                 return self.send_bytes(make_png(uid, 600, 200), "image/png")
             return self.send_bytes(make_png(uid), "image/png")
-        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(/thumb)?$", path)
+        m = re.match(r"^/media/(\d+)(?:\.(\w+))?(?::(?:thumb|small|medium|large|orig))?(/thumb)?$", path)
         if m:
             mid = m.group(1)
             if m.group(3):
